@@ -17,10 +17,15 @@ const state = {
   highlightedMessageId: null,
   expandedReferences: new Set(),
   followLatestMessage: true,
+  pendingLatestCount: 0,
   status: { state: 'disconnected', error: '', selfId: null },
   query: '',
+  conversationFilter: 'all',
+  desktopDetailOpen: true,
   replyTarget: null,
   composerFormat: 'text',
+  markdownPreviewOpen: false,
+  attachmentPreviewUrl: null,
   pendingMediaType: null,
   pendingMediaSource: null,
   uploadMessages: new Map(),
@@ -31,6 +36,28 @@ const state = {
 const elements = Object.fromEntries(
   [...document.querySelectorAll('[id]')].map((element) => [element.id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), element]),
 )
+
+const phoneLayout = window.matchMedia('(max-width: 760px)')
+const overlayDetails = window.matchMedia('(max-width: 1100px)')
+const systemTheme = window.matchMedia('(prefers-color-scheme: dark)')
+let fileDragDepth = 0
+let themePreference
+try { themePreference = localStorage.getItem('qqbot-theme') } catch {}
+
+function applyTheme() {
+  const dark = themePreference === 'dark' || (!themePreference && systemTheme.matches)
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+  document.querySelector('meta[name="theme-color"]').content = dark ? '#17212b' : '#ffffff'
+  elements.themeToggle.setAttribute('aria-pressed', String(dark))
+}
+
+systemTheme.addEventListener('change', applyTheme)
+elements.themeToggle.addEventListener('click', () => {
+  themePreference = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+  try { localStorage.setItem('qqbot-theme', themePreference) } catch {}
+  applyTheme()
+})
+applyTheme()
 
 // Keep media elements alive across message-list refreshes.
 const audioPlayers = new Map()
@@ -629,6 +656,11 @@ function closeSendOptions() {
 function clearAttachmentFields() {
   state.pendingMediaType = null
   state.pendingMediaSource = null
+  if (state.attachmentPreviewUrl) URL.revokeObjectURL(state.attachmentPreviewUrl)
+  state.attachmentPreviewUrl = null
+  elements.attachmentThumb.removeAttribute('src')
+  elements.attachmentThumb.classList.add('hidden')
+  elements.attachmentIcon.classList.remove('hidden')
   elements.mediaUrl.value = ''
   elements.mediaFile.value = ''
   elements.mediaFileName.textContent = '未选择文件'
@@ -660,6 +692,9 @@ function renderSendOptions(mentionLocked) {
 function resetComposer(clearText = false) {
   state.replyTarget = null
   if (clearText) {
+    state.markdownPreviewOpen = false
+    fileDragDepth = 0
+    elements.dropOverlay.classList.add('hidden')
     elements.messageInput.value = ''
     elements.messageInput.style.height = 'auto'
     clearAttachmentFields()
@@ -677,11 +712,29 @@ function updateComposerMode() {
   elements.messageType.disabled = mentionLocked
   const textWithImage = state.pendingMediaType === 'image' && state.composerFormat === 'text'
   const showTextInput = !state.pendingMediaType || textWithImage
+  const canPreview = !state.pendingMediaType && state.composerFormat === 'markdown'
+  const previewOpen = canPreview && state.markdownPreviewOpen
+  const input = elements.messageInput
+  elements.markdownPreviewToggle.classList.toggle('hidden', !canPreview)
+  elements.markdownPreviewToggle.setAttribute('aria-pressed', String(previewOpen))
+  elements.markdownPreviewToggle.textContent = previewOpen ? '关闭预览' : '预览'
+  elements.markdownPreview.classList.toggle('hidden', !previewOpen)
+  if (previewOpen && elements.markdownPreview.dataset.source !== input.value) {
+    elements.markdownPreview.replaceChildren()
+    if (input.value.trim()) appendMarkdown(elements.markdownPreview, input.value)
+    else elements.markdownPreview.textContent = '输入内容后在此预览'
+    elements.markdownPreview.dataset.source = input.value
+  } else if (!previewOpen && elements.markdownPreview.hasChildNodes()) {
+    elements.markdownPreview.replaceChildren()
+    delete elements.markdownPreview.dataset.source
+  }
+  elements.charCounter.classList.toggle('hidden', !showTextInput || input.value.length < input.maxLength * 0.9)
+  elements.charCounter.textContent = `${input.value.length}/${input.maxLength}`
   elements.messageInput.classList.toggle('hidden', !showTextInput)
   elements.mediaInputs.classList.toggle('hidden', !state.pendingMediaType)
   elements.mediaUrlRow.classList.toggle('hidden', state.pendingMediaSource !== 'url')
   elements.attachmentChip.classList.toggle('hidden', state.pendingMediaSource !== 'local' || !elements.mediaFile.files[0])
-  elements.composerModeBadge.textContent = state.composerFormat === 'markdown' ? 'Markdown' : '普通消息'
+  elements.composerModeBadge.classList.toggle('hidden', !canPreview)
   elements.composerModeBadge.classList.toggle('locked', mentionLocked)
   for (const tool of document.querySelectorAll('.media-tool')) {
     tool.classList.toggle('active', tool.dataset.mediaType === state.pendingMediaType)
@@ -691,13 +744,13 @@ function updateComposerMode() {
   const shortcutLabel = state.sendShortcut === 'enter' ? 'Enter' : 'Ctrl+Enter'
 
   if (!state.pendingMediaType && state.composerFormat === 'markdown') {
-    elements.messageInput.placeholder = `输入 Markdown 消息，${shortcutLabel} 发送`
-    elements.composerHint.textContent = `Markdown · ${shortcutLabel} 发送`
+    elements.messageInput.placeholder = '输入 Markdown 消息'
+    elements.composerHint.textContent = `${shortcutLabel} 发送`
     return
   }
   if (!state.pendingMediaType) {
-    elements.messageInput.placeholder = `输入普通消息，可附带一张图片，${shortcutLabel} 发送`
-    elements.composerHint.textContent = `普通消息 · ${shortcutLabel} 发送`
+    elements.messageInput.placeholder = '输入消息'
+    elements.composerHint.textContent = `${shortcutLabel} 发送`
     return
   }
   const rule = mediaTypeRules[state.pendingMediaType]
@@ -711,8 +764,7 @@ function updateComposerMode() {
   }
 }
 
-function validateSelectedFile(file, warnSoft = false) {
-  const type = state.pendingMediaType
+function validateSelectedFile(file, warnSoft = false, type = state.pendingMediaType) {
   const rule = mediaTypeRules[type]
   if (!rule) throw new Error('请选择媒体消息类型')
   const extension = file.name.split('.').pop()?.toLowerCase() || ''
@@ -725,6 +777,50 @@ function validateSelectedFile(file, warnSoft = false) {
     return window.confirm(`${rule.label}大小超过官方 ${rule.softLimitMb} MB 软限制，仍要选择吗？`)
   }
   return true
+}
+
+function showLocalAttachment(file) {
+  const type = state.pendingMediaType
+  elements.mediaFileName.textContent = file.name
+  elements.attachmentMeta.textContent = `${mediaTypeRules[type].label} · ${(file.size / 1024 / 1024).toFixed(1)} MB`
+  if (state.attachmentPreviewUrl) URL.revokeObjectURL(state.attachmentPreviewUrl)
+  state.attachmentPreviewUrl = type === 'image' ? URL.createObjectURL(file) : null
+  elements.attachmentThumb.classList.toggle('hidden', !state.attachmentPreviewUrl)
+  elements.attachmentIcon.classList.toggle('hidden', Boolean(state.attachmentPreviewUrl))
+  if (state.attachmentPreviewUrl) elements.attachmentThumb.src = state.attachmentPreviewUrl
+  else elements.attachmentThumb.removeAttribute('src')
+  updateComposerMode()
+}
+
+function attachTransferredFile(files, imagesOnly = false) {
+  if (!state.selectedId || files.length === 0) return
+  if (elements.messageType.disabled) {
+    showToast('含有 @ 标签的消息不能添加附件', true)
+    return
+  }
+  if (files.length !== 1) {
+    showToast('一次可添加一个文件', true)
+    return
+  }
+  const file = files[0]
+  const extension = file.name.split('.').pop()?.toLowerCase()
+  const type = Object.keys(mediaTypeRules).find((key) => mediaTypeRules[key].extensions?.includes(extension)) ?? 'file'
+  if (imagesOnly && type !== 'image') {
+    showToast('粘贴图片仅支持 PNG 或 JPG', true)
+    return
+  }
+  try {
+    if (!validateSelectedFile(file, true, type)) return
+    const transfer = new DataTransfer()
+    transfer.items.add(file)
+    clearAttachmentFields()
+    state.pendingMediaType = type
+    state.pendingMediaSource = 'local'
+    elements.mediaFile.files = transfer.files
+    showLocalAttachment(file)
+  } catch (error) {
+    showToast(error.message, true)
+  }
 }
 
 function beginMediaSelection(type, source) {
@@ -976,6 +1072,7 @@ function applyAccountSnapshot(snapshot) {
   state.locatingReference = false
   state.highlightedMessageId = null
   state.expandedReferences.clear()
+  state.pendingLatestCount = 0
   clearTimeout(focusReferencedMessage.timer)
   setMobileDetailOpen(false)
   if (history.state?.mobileDetailOpen) history.replaceState({ ...history.state, mobileDetailOpen: false }, '')
@@ -989,20 +1086,29 @@ function applyAccountSnapshot(snapshot) {
 
 function renderConversations() {
   const query = state.query.toLocaleLowerCase('zh-CN')
-  const filtered = state.conversations.filter((conversation) =>
-    `${conversation.title} ${conversation.subtitle} ${conversation.lastMessage}`.toLocaleLowerCase('zh-CN').includes(query),
-  )
+  const filter = state.conversationFilter
+  const unreadCount = state.conversations.reduce((count, conversation) => count + conversation.unread, 0)
+  renderCount(elements.unreadFilterCount, unreadCount)
+  const filtered = state.conversations.filter((conversation) => {
+    const matchesFilter = filter === 'all' || filter === conversation.type || (filter === 'unread' && conversation.unread > 0)
+    return matchesFilter && `${conversation.title} ${conversation.subtitle} ${conversation.lastMessage}`.toLocaleLowerCase('zh-CN').includes(query)
+  })
   elements.conversationList.replaceChildren()
   if (filtered.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'list-empty'
-    empty.textContent = state.query ? '没有匹配的会话' : '暂无会话\n收到消息后会自动出现'
+    empty.textContent = state.query || filter !== 'all' ? '没有匹配的会话' : '暂无会话\n收到消息后会自动出现'
     elements.conversationList.append(empty)
     return
   }
   for (const conversation of filtered) {
     const button = document.createElement('button')
-    button.className = `conversation-item ${conversation.id === state.selectedId ? 'active' : ''}`
+    button.type = 'button'
+    button.className = 'conversation-item'
+    const isCurrent = conversation.id === state.selectedId
+    button.classList.toggle('active', isCurrent)
+    button.classList.toggle('has-unread', conversation.unread > 0)
+    if (isCurrent) button.setAttribute('aria-current', 'true')
     button.addEventListener('click', () => selectConversation(conversation.id))
 
     const avatar = document.createElement('span')
@@ -1032,9 +1138,27 @@ function renderConversations() {
   }
 }
 
+function renderCount(element, count) {
+  element.textContent = count > 99 ? '99+' : String(count)
+  element.classList.toggle('hidden', count === 0)
+}
+
 function isMessageListNearBottom(threshold = 80) {
   const list = elements.messageList
   return list.scrollHeight - list.clientHeight - list.scrollTop <= threshold
+}
+
+function isChatVisible() {
+  return !phoneLayout.matches || document.body.classList.contains('mobile-chat-open')
+}
+
+function updateScrollBottomButton() {
+  const nearBottom = isMessageListNearBottom()
+  if (nearBottom) state.pendingLatestCount = 0
+  elements.scrollBottomButton.classList.toggle('hidden', nearBottom || !state.selectedId)
+  renderCount(elements.scrollBottomBadge, state.pendingLatestCount)
+  elements.scrollBottomButton.setAttribute('aria-label',
+    state.pendingLatestCount ? `回到底部，${state.pendingLatestCount} 条新消息` : '回到底部')
 }
 
 function updateMessageHistoryStatus() {
@@ -1295,6 +1419,7 @@ function renderMessages(options = {}) {
     } else {
       elements.messageList.scrollTop = previousScrollTop
     }
+    updateScrollBottomButton()
   })
 }
 
@@ -1407,15 +1532,20 @@ function renderSelectedConversation() {
   const hasConversation = Boolean(conversation)
   elements.emptyState.classList.toggle('hidden', hasConversation)
   elements.chatView.classList.toggle('hidden', !hasConversation)
+  syncDetailPanel()
   if (!conversation) {
     stopAllAudioPlayers()
+    elements.imageLightboxDialog.close()
     elements.messageList.replaceChildren()
+    updateScrollBottomButton()
     return
   }
 
   elements.chatTitle.textContent = conversation.title
   elements.chatSubtitle.textContent = conversation.subtitle
   elements.chatType.textContent = typeLabels[conversation.type]
+  elements.chatAvatar.className = `chat-header-avatar ${conversation.type}`
+  renderAvatar(elements.chatAvatar, conversation.title, conversation.avatarUrl)
   elements.detailAvatar.className = `detail-avatar ${conversation.type}`
   renderAvatar(elements.detailAvatar, conversation.title, conversation.avatarUrl)
   elements.detailTitle.textContent = conversation.title
@@ -1464,7 +1594,10 @@ function formatDateTime(value) {
 }
 
 async function loadConversations() {
-  state.conversations = await api('/api/conversations')
+  const accountGeneration = state.accountGeneration
+  const conversations = await api('/api/conversations')
+  if (accountGeneration !== state.accountGeneration) return
+  state.conversations = conversations
   if (state.selectedId && !state.conversations.some((item) => item.id === state.selectedId)) state.selectedId = null
   renderConversations()
   renderSelectedConversation()
@@ -1472,8 +1605,9 @@ async function loadConversations() {
 
 async function selectConversation(id) {
   closeMessageData()
+  elements.imageLightboxDialog.close()
   stopAllAudioPlayers()
-  const shouldOpenMobileHistory = window.innerWidth < 760 && !document.body.classList.contains('mobile-chat-open')
+  const shouldOpenMobileHistory = phoneLayout.matches && !document.body.classList.contains('mobile-chat-open')
   const loadToken = ++state.messageLoadToken
   setMobileDetailOpen(false)
   if (history.state?.mobileDetailOpen) history.replaceState({ ...history.state, mobileDetailOpen: false }, '')
@@ -1488,6 +1622,7 @@ async function selectConversation(id) {
   state.locatingReference = false
   state.highlightedMessageId = null
   state.expandedReferences.clear()
+  state.pendingLatestCount = 0
   clearTimeout(focusReferencedMessage.timer)
   const page = await api(`/api/conversations/${encodeURIComponent(id)}/messages?limit=200`)
   if (state.selectedId !== id || state.messageLoadToken !== loadToken) return
@@ -1501,7 +1636,7 @@ async function selectConversation(id) {
   renderConversations()
   renderSelectedConversation()
   renderMessages({ stickToBottom: true })
-  if (window.innerWidth < 760) {
+  if (phoneLayout.matches) {
     document.body.classList.add('mobile-chat-open')
     if (shouldOpenMobileHistory) history.pushState({ ...history.state, mobileChatOpen: true }, '')
   }
@@ -1542,11 +1677,19 @@ function closeMobileChat() {
 
 function setMobileDetailOpen(open) {
   document.body.classList.toggle('mobile-detail-open', open)
+  syncDetailPanel()
+}
+
+function syncDetailPanel() {
+  const desktopOpen = Boolean(state.selectedId) && !overlayDetails.matches && state.desktopDetailOpen
+  const open = desktopOpen || (overlayDetails.matches && document.body.classList.contains('mobile-detail-open'))
+  elements.appShell.classList.toggle('detail-visible', desktopOpen)
   elements.chatType.setAttribute('aria-expanded', String(open))
+  elements.detailToggleButton.setAttribute('aria-expanded', String(open))
 }
 
 function openMobileDetail() {
-  if (!state.selectedId || window.innerWidth > 1100) return
+  if (!state.selectedId || !overlayDetails.matches) return
   setMobileDetailOpen(true)
   if (!history.state?.mobileDetailOpen) {
     history.pushState({ ...history.state, mobileDetailOpen: true }, '')
@@ -1557,7 +1700,22 @@ function closeMobileDetail() {
   setMobileDetailOpen(false)
 }
 
-elements.chatType.addEventListener('click', openMobileDetail)
+function toggleDetails() {
+  if (overlayDetails.matches) {
+    openMobileDetail()
+    return
+  }
+  state.desktopDetailOpen = !state.desktopDetailOpen
+  syncDetailPanel()
+}
+
+elements.chatType.addEventListener('click', toggleDetails)
+elements.detailToggleButton.addEventListener('click', toggleDetails)
+elements.desktopDetailClose.addEventListener('click', () => {
+  state.desktopDetailOpen = false
+  syncDetailPanel()
+  elements.detailToggleButton.focus()
+})
 elements.mobileDetailBack.addEventListener('click', () => {
   if (history.state?.mobileDetailOpen) history.back()
   else closeMobileDetail()
@@ -1569,8 +1727,8 @@ elements.mobileBackButton.addEventListener('click', () => {
 })
 
 window.addEventListener('popstate', (event) => {
-  document.body.classList.toggle('mobile-chat-open', Boolean(event.state?.mobileChatOpen && state.selectedId))
-  setMobileDetailOpen(Boolean(event.state?.mobileDetailOpen && state.selectedId && window.innerWidth <= 1100))
+  document.body.classList.toggle('mobile-chat-open', Boolean(event.state?.mobileChatOpen && state.selectedId && phoneLayout.matches))
+  setMobileDetailOpen(Boolean(event.state?.mobileDetailOpen && state.selectedId && overlayDetails.matches))
   closeContextMenu()
   closeSendOptions()
 })
@@ -1747,6 +1905,17 @@ elements.searchInput.addEventListener('input', () => {
   renderConversations()
 })
 
+elements.conversationFilters.addEventListener('click', (event) => {
+  const filter = event.target.closest('button[data-filter]')
+  if (!filter) return
+  state.conversationFilter = filter.dataset.filter
+  for (const button of elements.conversationFilters.querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button === filter))
+  }
+  elements.conversationList.scrollTop = 0
+  renderConversations()
+})
+
 elements.messageInput.addEventListener('keydown', (event) => {
   if (event.isComposing || event.key !== 'Enter') return
   const shouldSend = state.sendShortcut === 'enter'
@@ -1766,6 +1935,11 @@ for (const button of document.querySelectorAll('[data-media-action]')) {
 
 elements.cancelAttachment.addEventListener('click', clearAttachment)
 elements.cancelMediaUrl.addEventListener('click', clearAttachment)
+
+elements.markdownPreviewToggle.addEventListener('click', () => {
+  state.markdownPreviewOpen = !state.markdownPreviewOpen
+  updateComposerMode()
+})
 
 elements.sendOptionsButton.addEventListener('click', () => {
   const opening = elements.sendOptionsMenu.classList.contains('hidden')
@@ -1810,16 +1984,7 @@ elements.mediaFile.addEventListener('change', () => {
       clearAttachment()
       return
     }
-    elements.mediaFileName.textContent = `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MB`
-    elements.attachmentMeta.textContent = `${mediaTypeRules[state.pendingMediaType].label} · 本地文件`
-    elements.attachmentIcon.textContent = state.pendingMediaType === 'image'
-      ? '▣'
-      : state.pendingMediaType === 'video'
-        ? '▶'
-        : state.pendingMediaType === 'audio'
-          ? '♪'
-          : '▤'
-    updateComposerMode()
+    showLocalAttachment(file)
   } catch (error) {
     clearAttachment()
     showToast(error.message, true)
@@ -1831,6 +1996,29 @@ elements.messageInput.addEventListener('input', () => {
   elements.messageInput.style.height = `${Math.min(elements.messageInput.scrollHeight, 140)}px`
   updateComposerMode()
 })
+
+elements.messageInput.addEventListener('paste', (event) => {
+  const files = [...(event.clipboardData?.files ?? [])].filter((file) => file.type.startsWith('image/'))
+  if (!files.length || !state.selectedId) return
+  event.preventDefault()
+  attachTransferredFile(files, true)
+})
+
+for (const eventName of ['dragenter', 'dragover', 'dragleave', 'drop']) {
+  elements.chatView.addEventListener(eventName, (event) => {
+    const transfer = event.dataTransfer
+    if (!transfer?.types.includes('Files')) return
+    event.preventDefault()
+    if (eventName === 'dragenter') fileDragDepth += 1
+    if (eventName === 'dragleave') fileDragDepth = Math.max(0, fileDragDepth - 1)
+    if (eventName === 'dragover') transfer.dropEffect = 'copy'
+    if (eventName === 'drop') {
+      fileDragDepth = 0
+      attachTransferredFile(transfer.files)
+    }
+    elements.dropOverlay.classList.toggle('hidden', fileDragDepth === 0)
+  })
+}
 
 elements.cancelReply.addEventListener('click', () => {
   state.replyTarget = null
@@ -1854,15 +2042,24 @@ document.addEventListener('keydown', (event) => {
 })
 window.addEventListener('resize', () => {
   closeContextMenu()
-  if (window.innerWidth >= 760) document.body.classList.remove('mobile-chat-open')
-  if (window.innerWidth > 1100) {
+  document.body.classList.toggle('mobile-chat-open', Boolean(phoneLayout.matches && state.selectedId && history.state?.mobileChatOpen))
+  if (!overlayDetails.matches) {
     closeMobileDetail()
     if (history.state?.mobileDetailOpen) history.replaceState({ ...history.state, mobileDetailOpen: false }, '')
   }
+  syncDetailPanel()
+  updateScrollBottomButton()
+})
+elements.scrollBottomButton.addEventListener('click', () => {
+  elements.messageList.scrollTop = elements.messageList.scrollHeight
+  state.followLatestMessage = true
+  elements.messageList.focus({ preventScroll: true })
+  updateScrollBottomButton()
 })
 elements.messageList.addEventListener('scroll', () => {
   closeContextMenu()
   state.followLatestMessage = isMessageListNearBottom()
+  updateScrollBottomButton()
   if (elements.messageList.scrollTop <= 80) void loadOlderMessages()
 }, { passive: true })
 elements.messageList.addEventListener('load', (event) => {
@@ -1870,6 +2067,36 @@ elements.messageList.addEventListener('load', (event) => {
     requestAnimationFrame(() => { elements.messageList.scrollTop = elements.messageList.scrollHeight })
   }
 }, true)
+
+elements.messageList.addEventListener('click', (event) => {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+  const link = event.target.closest('a')
+  const image = link?.querySelector('img')
+  if (!image || !link.matches('.message-image-link, .message-markdown a')) return
+  const imageUrl = safeMediaUrl(image.currentSrc || image.src)
+  if (!imageUrl || safeMediaUrl(link.href) !== imageUrl) return
+  event.preventDefault()
+  elements.lightboxCaption.textContent = image.alt || '图片预览'
+  elements.lightboxImage.alt = image.alt || '消息图片'
+  elements.lightboxImage.referrerPolicy = 'no-referrer'
+  elements.lightboxImage.src = imageUrl
+  elements.lightboxOriginal.href = imageUrl
+  elements.imageLightboxDialog.showModal()
+})
+elements.closeLightbox.addEventListener('click', () => elements.imageLightboxDialog.close())
+elements.lightboxZoom.addEventListener('click', () => {
+  const zoomed = elements.imageLightboxDialog.classList.toggle('zoomed')
+  elements.lightboxZoom.setAttribute('aria-pressed', String(zoomed))
+})
+elements.imageLightboxDialog.addEventListener('click', (event) => {
+  if (event.target.matches('.lightbox-stage')) elements.imageLightboxDialog.close()
+})
+elements.imageLightboxDialog.addEventListener('close', () => {
+  elements.lightboxImage.removeAttribute('src')
+  elements.lightboxOriginal.removeAttribute('href')
+  elements.lightboxZoom.setAttribute('aria-pressed', 'false')
+  elements.imageLightboxDialog.classList.remove('zoomed')
+})
 
 elements.composer.addEventListener('submit', async (event) => {
   event.preventDefault()
@@ -1984,15 +2211,27 @@ eventSource.addEventListener('status', (event) => {
   renderStatus()
 })
 eventSource.addEventListener('message', async (event) => {
-  const payload = JSON.parse(event.data)
+  const { message } = JSON.parse(event.data)
+  const loadToken = state.messageLoadToken
+  const selected = message.conversationId === state.selectedId
   const shouldFollowLatest = state.followLatestMessage || isMessageListNearBottom()
-  if (payload.message.conversationId === state.selectedId && !state.messages.some((item) => item.id === payload.message.id)) {
-    state.messages.push(payload.message)
+  if (selected && !state.messages.some((item) => item.id === message.id)) {
+    state.messages.push(message)
+    if (message.direction === 'incoming' && !shouldFollowLatest && isChatVisible()) state.pendingLatestCount += 1
   }
-  await loadConversations()
-  if (payload.message.conversationId === state.selectedId) {
-    await api(`/api/conversations/${encodeURIComponent(state.selectedId)}/read`, { method: 'POST' })
-    renderMessages({ stickToBottom: shouldFollowLatest })
+  try {
+    await loadConversations()
+    if (!selected || loadToken !== state.messageLoadToken || message.conversationId !== state.selectedId) return
+    const stickToBottom = state.followLatestMessage || isMessageListNearBottom()
+    renderMessages({ stickToBottom })
+    if (!isChatVisible()) return
+    await api(`/api/conversations/${encodeURIComponent(message.conversationId)}/read`, { method: 'POST' })
+    if (loadToken !== state.messageLoadToken) return
+    const conversation = state.conversations.find((item) => item.id === message.conversationId)
+    if (conversation) conversation.unread = 0
+    renderConversations()
+  } catch (error) {
+    showToast(error.message, true)
   }
 })
 eventSource.addEventListener('message-update', async (event) => {
