@@ -392,7 +392,10 @@ export async function handleMediaRequest(
     if (!accountId || accountId !== store.getActiveAccount()?.id) {
       throw new DownloadError(409, 'Bot 账号已切换，请刷新消息后重新下载')
     }
-    const message = store.getMessage(decodeURIComponent(match[1]), decodeURIComponent(match[2]))
+    const message = await store.getMessage(decodeURIComponent(match[1]), decodeURIComponent(match[2]), accountId)
+    if (accountId !== store.getActiveAccount()?.id) {
+      throw new DownloadError(409, 'Bot 账号已切换，请刷新消息后重新下载')
+    }
     if (!message || message.status === 'recalled') throw new DownloadError(404, `${labels[kind]}消息不存在或已撤回`)
     const attachment = findMessageMedia(message, kind, Number(match[4]))
     if (!attachment) throw new DownloadError(404, `${labels[kind]}附件不存在或没有下载地址`)

@@ -34,7 +34,7 @@ test('installed SDK voice parsing survives Web normalization and persistence wit
   await fixture.store.addMessage(fixture.conversation, { ...message, conversationId: fixture.conversation.id })
   const reloaded = new JsonStore(fixture.directory)
   await reloaded.initialize()
-  assert.deepEqual(reloaded.getMessage(fixture.conversation.id, message.id)?.parts, [part])
+  assert.deepEqual((await reloaded.getMessage(fixture.conversation.id, message.id))?.parts, [part])
   assert.deepEqual(normalizeMediaPart('audio', { url: 'https://audio.example/original', voice_wav_url: 'javascript:unsafe()' }), {
     type: 'audio', url: 'https://audio.example/original',
   })

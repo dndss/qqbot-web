@@ -139,11 +139,6 @@ export interface MessagePage {
   nextCursor: string | null
 }
 
-export interface Database {
-  conversations: Conversation[]
-  messages: StoredMessage[]
-}
-
 export interface IncomingMessageLike {
   message_type: 'private' | 'group'
   sub_type?: string

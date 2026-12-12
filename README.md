@@ -36,7 +36,7 @@
 - 保存多个 Bot 账号并在 Web 中切换；同一时间只连接一个 Bot，每个账号使用独立聊天记录文件
 - 使用 `thirdqq.qlogo.cn/qqapp/{appid}/{openid}/100` 显示 C2C 联系人和群消息发送者头像
 - 使用 SSE 将新消息实时推送到浏览器
-- 本地持久化最近 20,000 条消息
+- 聊天记录按会话和日期保存在本地 JSONL，打开会话时从磁盘读取最近 200 条
 - Secret 仅保存在服务端，配置读取接口不会返回 Secret
 
 ## 环境要求
@@ -117,13 +117,14 @@ pnpm start
 
 ## 数据与安全
 
-- 多账号配置保存在 `data/accounts.json`，每个账号的消息保存在 `data/bots/{accountId}/messages.json`。
+- 多账号配置保存在 `data/accounts.json`。每个账号的会话摘要保存在 `data/bots/{accountId}/conversations.json`，消息保存在 `data/bots/{accountId}/messages/{groups|users}/id_{targetId}/YYYY-MM-DD.jsonl`，日期按北京时间划分。
+- 启动和切换 Bot 时不读取消息正文。分页、引用、撤回和媒体查询按需访问磁盘。服务端只保留当前 Bot 最近收到的最多 99 条去重标识，重启或切换账号时清空。标识未命中时仍会检查同一会话内的磁盘记录。
 - 图片缓存保存在 `data/bots/{accountId}/media/`：收到的图片支持 JPEG、PNG、GIF 和 WebP、单文件最大 10 MB；成功发送的本地 PNG/JPG 也会进入缓存并在自己的消息中展示。每个 Bot 的图片缓存总计最大 1 GB，超限后自动删除最旧的缓存。
 - 图片缓存下载超时为 15 秒；缓存失败时 Web 端会回退到 QQ 官方远程地址。视频和音频通过服务端流式下载，不保存到本地；下载连接或连续无数据超时为 30 秒，单文件最大 200 MB，仅接受公网 HTTPS 地址。普通文件仍使用原链接。
 - 音频消息分别保存原文件的 `url` 与可选 WAV 副本的 `wavUrl`。旧记录若没有保存 WAV 地址，无法根据 AMR URL 恢复；不会把原文件改后缀冒充 WAV。在线播放使用官方 WAV 副本，共用下载模块的安全校验和流式传输；进度区间与接口说明见 [音频下载与播放接口](docs/audio-media.md)。
 - 每条合并聊天记录最多自动缓存 20 张图片或动图；QQ 官方接口当前只支持接收合并消息，不支持主动发送。
 - QQ 系统表情事件只包含表情 ID 和说明文字；Web 端使用内置 APNG/PNG 图片显示，遇到未知 ID 或资源加载失败时回退为文字说明。图片形式的表情包仍按普通图片缓存。
-- 首次升级会把旧的 `data/config.json` 和 `data/messages.json` 复制到新结构，旧文件保留不删除。
+- 尚未设置 Bot 账号时，服务端会尝试导入旧版 `data/config.json` 的账号配置。
 - 从账号列表删除 Bot 时只移除配置入口，不删除对应的聊天记录文件。
 - `data/` 已被 `.gitignore` 排除。
 - 默认只监听 `127.0.0.1`。若改为局域网或公网地址，请先增加登录认证和 HTTPS，当前版本不应直接暴露到公网。

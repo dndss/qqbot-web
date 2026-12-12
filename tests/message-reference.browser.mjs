@@ -95,12 +95,12 @@ const server = createServer(async (request, response) => {
     if (url.pathname === '/test-markdown-missing.png') { response.writeHead(404); return response.end() }
     if (url.pathname === '/api/status') return json(200, currentStatus())
     if (url.pathname === '/api/accounts') return json(200, fixture.store.listAccounts())
-    if (url.pathname === '/api/conversations') return json(200, fixture.store.listConversations())
+    if (url.pathname === '/api/conversations') return json(200, await fixture.store.listConversations())
     if (url.pathname === '/api/accounts/select' && request.method === 'POST') {
       let body = ''
       for await (const chunk of request) body += chunk
       await fixture.store.selectAccount(JSON.parse(body).accountId)
-      const snapshot = { accounts: fixture.store.listAccounts(), conversations: fixture.store.listConversations(), status: currentStatus() }
+      const snapshot = { accounts: fixture.store.listAccounts(), conversations: await fixture.store.listConversations(), status: currentStatus() }
       broadcast('reset', snapshot)
       return json(200, snapshot)
     }
@@ -132,16 +132,16 @@ const server = createServer(async (request, response) => {
       referenceRequests += 1
       if (delayReference) await new Promise((resolve) => setTimeout(resolve, 500))
       const conversationId = decodeURIComponent(reference[1])
-      const target = fixture.store.getMessageReference(conversationId, decodeURIComponent(reference[2]))
+      const target = await fixture.store.getMessageReference(conversationId, decodeURIComponent(reference[2]))
       if (!target) return json(404, { error: '原消息未保存在当前会话中，无法定位' })
       return json(200, {
-        ...fixture.store.listMessagesPage(conversationId, 200, url.searchParams.get('before') || undefined, target.id),
+        ...await fixture.store.listMessagesPage(conversationId, 200, url.searchParams.get('before') || undefined, target.id),
         messageId: target.id,
       })
     }
     const messages = url.pathname.match(/^\/api\/conversations\/([^/]+)\/messages$/)
     if (messages && request.method === 'POST') { messageSendRequests++; return json(409, { error: 'Test does not send messages' }) }
-    if (messages) return json(200, fixture.store.listMessagesPage(
+    if (messages) return json(200, await fixture.store.listMessagesPage(
       decodeURIComponent(messages[1]), 200, url.searchParams.get('before') || undefined,
     ))
     if (url.pathname.endsWith('/read')) return json(200, { ok: true })
@@ -217,7 +217,7 @@ const verifyMessageData = async () => {
   for (const id of ['message-426', 'message-440', 'message-437', 'message-434', 'message-428']) {
     await openMessageData(id)
     const text = await json.textContent()
-    assert.equal(text, JSON.stringify(fixture.store.getMessage(fixture.conversation.id, id), null, 2))
+    assert.equal(text, JSON.stringify(await fixture.store.getMessage(fixture.conversation.id, id), null, 2))
     assert.equal(Object.hasOwn(JSON.parse(text), 'reference'), false)
     assert.equal(await json.locator('img, script').count(), 0, 'JSON is displayed as text')
     await dialog.getByRole('button', { name: '复制 JSON', exact: true }).click()
@@ -265,7 +265,7 @@ const verifyMessageData = async () => {
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: window.savedDataClipboard })
     document.execCommand = window.savedDataExecCommand
   })
-  broadcast('reset', { accounts: fixture.store.listAccounts(), conversations: fixture.store.listConversations(), status: currentStatus() })
+  broadcast('reset', { accounts: fixture.store.listAccounts(), conversations: await fixture.store.listConversations(), status: currentStatus() })
   await dialog.waitFor({ state: 'hidden' })
   await page.waitForFunction(() => document.getElementById('message-data-json').textContent === '')
 }
@@ -484,7 +484,7 @@ try {
     await audio().evaluate((element) => { element.currentTime = 2 })
     await page.waitForFunction(() => document.querySelector('.message-row[data-message-id="message-432"] audio')?.currentTime >= 2)
     const original = await audio().elementHandle()
-    broadcast('message-update', { ...fixture.store.getMessage(fixture.conversation.id, 'message-430'), content: 'Refresh while playing' })
+    broadcast('message-update', { ...await fixture.store.getMessage(fixture.conversation.id, 'message-430'), content: 'Refresh while playing' })
     await row('message-430').getByText('Refresh while playing', { exact: true }).waitFor()
     assert.equal(await original.evaluate((element) => element === document.querySelector('.message-row[data-message-id="message-432"] audio')), true)
     assert.equal(await audio().evaluate((element) => element.paused), false)

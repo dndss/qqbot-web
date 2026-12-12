@@ -1,20 +1,26 @@
 import { randomUUID } from 'node:crypto'
-import { appendFile, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { createWriteStream } from 'node:fs'
+import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import type {
   AccountRegistry,
   BotAccount,
   BotConfig,
   Conversation,
-  Database,
   PublicBotAccount,
   MessagePage,
   StoredMessage,
   MessageReference,
 } from './types.ts'
 
-const EMPTY_DATABASE: Database = { conversations: [], messages: [] }
 const EMPTY_REGISTRY: AccountRegistry = { selectedAccountId: null, accounts: [] }
+const RECENT_INCOMING_LIMIT = 99
+const REFERENCE_DEPTH = 16
+type MessageLocation = { path: string; message: StoredMessage }
+type MessagePartition = { path: string; conversationId: string }
 type MessageIndexes = {
   byId: Map<string, StoredMessage>
   byIdx: Map<string, StoredMessage>
@@ -26,13 +32,51 @@ const MESSAGE_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
   day: '2-digit',
 })
 
+function compareMessages(left: StoredMessage, right: StoredMessage): number {
+  return left.timestamp - right.timestamp || left.id.localeCompare(right.id)
+}
+
+function referenceKey(message: StoredMessage): { index: string; allowId: boolean } | undefined {
+  if (message.refMsgIdx) return { index: message.refMsgIdx, allowId: false }
+  const reply = message.parts?.find((part) => part.type === 'reply' && part.messageId)
+  if (reply?.type === 'reply') return { index: reply.messageId, allowId: true }
+}
+
+function resolveReference(source: StoredMessage, indexes: MessageIndexes): StoredMessage | undefined {
+  const key = referenceKey(source)
+  if (!key) return
+  const target = indexes.byIdx.get(key.index) ?? (key.allowId ? indexes.byId.get(key.index) : undefined)
+  return target?.id !== source.id ? target : undefined
+}
+
+function referenceSnapshot(message: StoredMessage, indexes: MessageIndexes, seen: Set<string>): MessageReference | undefined {
+  if (seen.size >= REFERENCE_DEPTH) return
+  const target = resolveReference(message, indexes)
+  if (!target || seen.has(target.id)) return
+  seen.add(target.id)
+  const reference = target.status === 'recalled' ? undefined : referenceSnapshot(target, indexes, seen)
+  return {
+    id: target.id,
+    senderName: target.senderName,
+    content: target.status === 'recalled' ? '[消息已撤回]' : target.content,
+    status: target.status,
+    ...(target.status !== 'recalled' && target.quotedMessage ? { quotedMessage: target.quotedMessage } : {}),
+    ...(reference ? { reference } : {}),
+  }
+}
+
+function withReference(message: StoredMessage, indexes: MessageIndexes): StoredMessage {
+  const reference = referenceSnapshot(message, indexes, new Set([message.id]))
+  return reference ? { ...message, reference } : message
+}
+
 export class JsonStore {
   readonly dataDirectory: string
   readonly accountsPath: string
   readonly legacyConfigPath: string
   #registry: AccountRegistry = structuredClone(EMPTY_REGISTRY)
-  #database: Database = structuredClone(EMPTY_DATABASE)
-  #writeQueue: Promise<void> = Promise.resolve()
+  #recentIncoming = new Set<string>()
+  #diskQueue: Promise<void> = Promise.resolve()
 
   constructor(dataDirectory: string) {
     this.dataDirectory = dataDirectory
@@ -69,7 +113,7 @@ export class JsonStore {
       this.#registry.selectedAccountId = this.#registry.accounts[0]?.id ?? null
       await this.#writeJson(this.accountsPath, this.#registry)
     }
-    await this.#loadActiveDatabase()
+    this.#recentIncoming.clear()
   }
 
   getActiveAccount(): BotAccount | null {
@@ -102,345 +146,486 @@ export class JsonStore {
 
   async saveAccount(input: Omit<BotAccount, 'id'>, accountId?: string): Promise<BotAccount> {
     if (!input.appid || !input.secret) throw new Error('AppID 和 Secret 均为必填项')
-    const duplicate = this.#registry.accounts.find(
-      (account) => account.appid === input.appid && account.id !== accountId,
-    )
-    if (duplicate) throw new Error('该 AppID 已存在')
+    return this.#enqueue(async () => {
+      const registry = structuredClone(this.#registry)
+      const duplicate = registry.accounts.some((account) => account.appid === input.appid && account.id !== accountId)
+      if (duplicate) throw new Error('该 AppID 已存在')
 
-    const previousSelectedId = this.#registry.selectedAccountId
-    let account: BotAccount
-    if (accountId) {
-      const index = this.#registry.accounts.findIndex((item) => item.id === accountId)
-      if (index < 0) throw new Error('Bot 账号不存在')
-      account = { ...this.#registry.accounts[index], ...input, id: accountId }
-      this.#registry.accounts[index] = account
-    } else {
-      account = { ...input, id: randomUUID() }
-      this.#registry.accounts.push(account)
-    }
-    this.#registry.selectedAccountId = account.id
-    await this.#writeJson(this.accountsPath, this.#registry)
-    if (previousSelectedId !== account.id) await this.#loadActiveDatabase()
-    return structuredClone(account)
-  }
-
-  async selectAccount(accountId: string): Promise<BotAccount> {
-    const account = this.#registry.accounts.find((item) => item.id === accountId)
-    if (!account) throw new Error('Bot 账号不存在')
-    if (this.#registry.selectedAccountId !== accountId) {
-      await this.#writeQueue
-      this.#registry.selectedAccountId = accountId
-      await this.#writeJson(this.accountsPath, this.#registry)
-      await this.#loadActiveDatabase()
-    }
-    return structuredClone(account)
-  }
-
-  async deleteAccount(accountId: string): Promise<void> {
-    const index = this.#registry.accounts.findIndex((item) => item.id === accountId)
-    if (index < 0) throw new Error('Bot 账号不存在')
-    await this.#writeQueue
-    const wasSelected = this.#registry.selectedAccountId === accountId
-    this.#registry.accounts.splice(index, 1)
-    if (wasSelected) this.#registry.selectedAccountId = this.#registry.accounts[0]?.id ?? null
-    await this.#writeJson(this.accountsPath, this.#registry)
-    if (wasSelected) await this.#loadActiveDatabase()
-  }
-
-  listConversations(): Conversation[] {
-    return [...this.#database.conversations].sort((a, b) => b.updatedAt - a.updatedAt)
-  }
-
-  getConversation(id: string): Conversation | undefined {
-    return this.#database.conversations.find((item) => item.id === id)
-  }
-
-  getMessage(conversationId: string, messageId: string): StoredMessage | undefined {
-    return this.#database.messages.find(
-      (message) => message.conversationId === conversationId && message.id === messageId,
-    )
-  }
-
-  getMessageReference(conversationId: string, messageId: string): StoredMessage | undefined {
-    const source = this.getMessage(conversationId, messageId)
-    if (!source) return undefined
-    const messages = this.#database.messages.filter((message) => message.conversationId === conversationId)
-    return this.#resolveReference(source, this.#referenceIndexes(messages))
-  }
-
-  withMessageReference(message: StoredMessage): StoredMessage {
-    const messages = this.#database.messages.filter((item) => item.conversationId === message.conversationId)
-    return this.#withReference(message, this.#referenceIndexes(messages))
-  }
-
-  #referenceIndexes(messages: StoredMessage[]): MessageIndexes {
-    return {
-      byId: new Map(messages.map((message) => [message.id, message])),
-      byIdx: new Map(messages.filter((message) => message.msgIdx).map((message) => [message.msgIdx!, message])),
-    }
-  }
-
-  #resolveReference(source: StoredMessage, indexes: MessageIndexes): StoredMessage | undefined {
-    const reply = source.parts?.find((part) => part.type === 'reply' && part.messageId)
-    // SDK reply 段通常携带引用索引，旧记录也可能直接携带消息 ID。
-    const target = source.refMsgIdx
-      ? indexes.byIdx.get(source.refMsgIdx)
-      : reply?.type === 'reply'
-        ? indexes.byIdx.get(reply.messageId) ?? indexes.byId.get(reply.messageId)
-        : undefined
-    return target?.id !== source.id ? target : undefined
-  }
-
-  #referenceSnapshot(message: StoredMessage, indexes: MessageIndexes, seen: Set<string>): MessageReference | undefined {
-    const target = this.#resolveReference(message, indexes)
-    if (!target || seen.has(target.id) || seen.size >= 16) return
-    seen.add(target.id)
-    const reference = target.status === 'recalled' ? undefined : this.#referenceSnapshot(target, indexes, seen)
-    return {
-      id: target.id,
-      senderName: target.senderName,
-      content: target.status === 'recalled' ? '[消息已撤回]' : target.content,
-      status: target.status,
-      ...(target.status !== 'recalled' && target.quotedMessage ? { quotedMessage: target.quotedMessage } : {}),
-      ...(reference ? { reference } : {}),
-    }
-  }
-
-  #withReference(message: StoredMessage, indexes: MessageIndexes): StoredMessage {
-    const target = this.#referenceSnapshot(message, indexes, new Set([message.id]))
-    if (!target) return message
-    return {
-      ...message,
-      reference: target,
-    }
-  }
-
-  listMessages(conversationId: string, limit = 200): StoredMessage[] {
-    return this.listMessagesPage(conversationId, limit).messages
-  }
-
-  listMessagesPage(conversationId: string, limit = 200, before?: string, through?: string): MessagePage {
-    const messages = this.#database.messages.filter((message) => message.conversationId === conversationId)
-    let end = messages.length
-    if (before) {
-      end = messages.findIndex((message) => message.id === before)
-      if (end < 0) throw new Error('消息分页游标已失效，请重新打开会话')
-    }
-    const pageSize = Math.min(Math.max(Number.isInteger(limit) ? limit : 200, 1), 200)
-    let start = Math.max(0, end - pageSize)
-    if (through) {
-      const targetIndex = messages.findIndex((message) => message.id === through)
-      if (targetIndex < 0) throw new Error('原消息未保存在当前会话中')
-      start = Math.min(start, Math.max(0, targetIndex - 20))
-    }
-    const page = messages.slice(start, end)
-    const indexes = this.#referenceIndexes(messages)
-    const hasMore = start > 0
-    return {
-      messages: page.map((message) => this.#withReference(message, indexes)),
-      hasMore,
-      nextCursor: hasMore ? page[0]?.id ?? null : null,
-    }
-  }
-
-  async addMessage(conversation: Conversation, message: StoredMessage): Promise<void> {
-    const account = this.getActiveAccount()
-    if (!account) throw new Error('尚未选择 Bot 账号')
-    const existingIndex = this.#database.conversations.findIndex((item) => item.id === conversation.id)
-    const existing = existingIndex >= 0 ? this.#database.conversations[existingIndex] : undefined
-    const nextConversation: Conversation = {
-      ...existing,
-      ...conversation,
-      // 手动刷新的联系人资料独立于消息快照，后续消息不能覆盖它。
-      ...(conversation.type === 'private' && existing?.userProfile ? {
-        userProfile: existing.userProfile,
-        title: existing.userProfile.username || conversation.title,
-        avatarUrl: existing.userProfile.avatar || conversation.avatarUrl,
-      } : {}),
-      unread: message.direction === 'incoming' ? (existing?.unread ?? 0) + 1 : (existing?.unread ?? 0),
-      lastMessage: message.content,
-      updatedAt: message.timestamp,
-    }
-    if (existingIndex >= 0) this.#database.conversations[existingIndex] = nextConversation
-    else this.#database.conversations.push(nextConversation)
-
-    const duplicate = this.#database.messages.some(
-      (item) => item.id === message.id && item.conversationId === message.conversationId,
-    )
-    if (!duplicate) this.#database.messages.push(message)
-
-    const conversations = structuredClone(this.#database.conversations)
-    const storedMessage = structuredClone(message)
-    const messagePath = this.#messagePath(account.id, message)
-    await this.#enqueueWrite(async () => {
-      await this.#writeJson(this.#conversationsPath(account.id), conversations)
-      if (!duplicate) await this.#appendJsonLine(messagePath, storedMessage)
+      let account: BotAccount
+      if (accountId) {
+        const index = registry.accounts.findIndex((item) => item.id === accountId)
+        if (index < 0) throw new Error('Bot 账号不存在')
+        account = { ...registry.accounts[index], ...input, id: accountId }
+        registry.accounts[index] = account
+      } else {
+        account = { ...input, id: randomUUID() }
+        registry.accounts.push(account)
+      }
+      registry.selectedAccountId = account.id
+      await this.#saveRegistry(registry)
+      return structuredClone(account)
     })
   }
 
-  async markRead(conversationId: string): Promise<void> {
-    const conversation = this.getConversation(conversationId)
-    if (!conversation || conversation.unread === 0) return
-    conversation.unread = 0
-    await this.#persistConversations()
+  async selectAccount(accountId: string): Promise<BotAccount> {
+    return this.#enqueue(async () => {
+      const account = this.#registry.accounts.find((item) => item.id === accountId)
+      if (!account) throw new Error('Bot 账号不存在')
+      if (this.#registry.selectedAccountId !== accountId) {
+        await this.#saveRegistry({ ...this.#registry, selectedAccountId: accountId })
+      }
+      return structuredClone(account)
+    })
+  }
+
+  async deleteAccount(accountId: string): Promise<void> {
+    await this.#enqueue(async () => {
+      const accounts = this.#registry.accounts.filter((item) => item.id !== accountId)
+      if (accounts.length === this.#registry.accounts.length) throw new Error('Bot 账号不存在')
+      const selectedAccountId = this.#registry.selectedAccountId === accountId
+        ? accounts[0]?.id ?? null
+        : this.#registry.selectedAccountId
+      await this.#saveRegistry({ accounts, selectedAccountId })
+    })
+  }
+
+  listConversations(): Promise<Conversation[]> {
+    return this.#withAccount(async (accountId) => {
+      const conversations = await this.#readConversations(accountId)
+      return conversations.sort((a, b) => b.updatedAt - a.updatedAt)
+    }, [])
+  }
+
+  getConversation(id: string, accountId = this.#registry.selectedAccountId): Promise<Conversation | undefined> {
+    return this.#withAccount(async (activeId) => {
+      const conversations = await this.#readConversations(activeId)
+      return conversations.find((item) => item.id === id)
+    }, undefined, accountId)
+  }
+
+  getMessage(conversationId: string, messageId: string, accountId = this.#registry.selectedAccountId): Promise<StoredMessage | undefined> {
+    return this.#withAccount(async (activeId) => {
+      const files = await this.#messageFiles(activeId, conversationId)
+      return (await this.#findMessages(files, [messageId])).get(messageId)?.message
+    }, undefined, accountId)
+  }
+
+  getMessageReference(conversationId: string, messageId: string, accountId = this.#registry.selectedAccountId): Promise<StoredMessage | undefined> {
+    return this.#withAccount(async (activeId) => {
+      const files = await this.#messageFiles(activeId, conversationId)
+      const source = (await this.#findMessages(files, [messageId])).get(messageId)?.message
+      if (!source) return
+      return resolveReference(source, await this.#referenceIndexes(files, [source], 1))
+    }, undefined, accountId)
+  }
+
+  withMessageReference(message: StoredMessage, accountId = this.#registry.selectedAccountId): Promise<StoredMessage> {
+    if (!referenceKey(message)) return Promise.resolve(message)
+    return this.#withAccount(async (id) => {
+      const files = await this.#messageFiles(id, message.conversationId)
+      return withReference(message, await this.#referenceIndexes(files, [message]))
+    }, message, accountId)
+  }
+
+  async listMessages(conversationId: string, limit = 200): Promise<StoredMessage[]> {
+    return (await this.listMessagesPage(conversationId, limit)).messages
+  }
+
+  listMessagesPage(
+    conversationId: string,
+    limit = 200,
+    before?: string,
+    through?: string,
+    accountId = this.#registry.selectedAccountId,
+  ): Promise<MessagePage> {
+    return this.#withAccount(async (activeId) => {
+      const files = await this.#messageFiles(activeId, conversationId)
+      const locations = await this.#findMessages(files, [before, through].filter((id): id is string => Boolean(id)))
+      const cursor = before ? locations.get(before) : undefined
+      if (before && !cursor) throw new Error('消息分页游标已失效，请重新打开会话')
+      const target = through ? locations.get(through) : undefined
+      if (through && !target) throw new Error('原消息未保存在当前会话中')
+
+      const pageSize = Math.min(Math.max(Number.isInteger(limit) ? limit : 200, 1), 200)
+      const latest = await this.#readLatest(files, pageSize + 1, cursor)
+      let page = latest.slice(0, pageSize)
+      let hasMore = latest.length > pageSize
+
+      if (target && page.length) {
+        const earlier = await this.#readLatest(files, 21, target)
+        const first = earlier[Math.min(19, earlier.length - 1)] ?? target
+        const pageStart = page.at(-1)!
+        if (compareMessages(first.message, pageStart.message) < 0) {
+          page = page.concat(await this.#readRange(files, first, pageStart))
+          hasMore = earlier.length === 21
+        }
+      }
+
+      const messages = page.reverse().map(({ message }) => message)
+      const indexes = await this.#referenceIndexes(files, messages)
+      return {
+        messages: messages.map((message) => withReference(message, indexes)),
+        hasMore,
+        nextCursor: hasMore ? messages[0]?.id ?? null : null,
+      }
+    }, { messages: [], hasMore: false, nextCursor: null }, accountId)
+  }
+
+  async addMessage(
+    conversation: Conversation,
+    message: StoredMessage,
+    accountId = this.#registry.selectedAccountId,
+  ): Promise<Conversation | undefined> {
+    if (!accountId) throw new Error('尚未选择 Bot 账号')
+    return this.#withAccount(async (id) => {
+      const incoming = message.direction === 'incoming'
+      const key = JSON.stringify([conversation.id, message.id])
+      if (incoming && this.#recentIncoming.has(key)) return
+
+      const conversations = await this.#readConversations(id)
+      const existingIndex = conversations.findIndex((item) => item.id === conversation.id)
+      const existing = conversations[existingIndex]
+      const directory = this.#messageDirectory(id, existing ?? conversation)
+      const files = await this.#messageFilesIn(directory, conversation.id)
+      if ((await this.#findMessages(files, [message.id])).size) return
+
+      const nextConversation: Conversation = {
+        ...existing,
+        ...conversation,
+        // 手动刷新的联系人资料独立于消息快照，后续消息不能覆盖它。
+        ...(conversation.type === 'private' && existing?.userProfile ? {
+          userProfile: existing.userProfile,
+          title: existing.userProfile.username || conversation.title,
+          avatarUrl: existing.userProfile.avatar || conversation.avatarUrl,
+        } : {}),
+        unread: (existing?.unread ?? 0) + (incoming ? 1 : 0),
+        lastMessage: message.content,
+        updatedAt: message.timestamp,
+      }
+      if (existingIndex >= 0) conversations[existingIndex] = nextConversation
+      else conversations.push(nextConversation)
+
+      const path = join(directory, this.#messageDate(message.timestamp) + '.jsonl')
+      await this.#appendMessage(path, message, id, conversations)
+      if (incoming) {
+        this.#recentIncoming.add(key)
+        if (this.#recentIncoming.size > RECENT_INCOMING_LIMIT) {
+          this.#recentIncoming.delete(this.#recentIncoming.values().next().value!)
+        }
+      }
+      return nextConversation
+    }, undefined, accountId)
+  }
+
+  async markRead(conversationId: string, accountId = this.#registry.selectedAccountId): Promise<void> {
+    await this.#withAccount(async (activeId) => {
+      const conversations = await this.#readConversations(activeId)
+      const conversation = conversations.find((item) => item.id === conversationId)
+      if (!conversation || conversation.unread === 0) return
+      conversation.unread = 0
+      await this.#writeJson(this.#conversationsPath(activeId), conversations)
+    }, undefined, accountId)
   }
 
   async updateMessage(
     conversationId: string,
     messageId: string,
     patch: Partial<StoredMessage>,
+    accountId = this.#registry.selectedAccountId,
   ): Promise<StoredMessage> {
-    const account = this.getActiveAccount()
-    if (!account) throw new Error('尚未选择 Bot 账号')
-    const message = this.getMessage(conversationId, messageId)
-    if (!message) throw new Error('消息不存在')
-    Object.assign(message, patch, { id: message.id, conversationId: message.conversationId })
-    const conversation = this.getConversation(conversationId)
-    const latest = this.#database.messages
-      .filter((item) => item.conversationId === conversationId)
-      .at(-1)
-    const conversationChanged = Boolean(conversation && latest?.id === message.id)
-    if (conversationChanged && conversation) conversation.lastMessage = message.content
+    if (!accountId) throw new Error('尚未选择 Bot 账号')
+    const updated = await this.#withAccount<StoredMessage | undefined>(async (id) => {
+      const conversations = await this.#readConversations(id)
+      const conversation = conversations.find((item) => item.id === conversationId)
+      if (!conversation) throw new Error('消息不存在')
+      const files = await this.#messageFilesIn(this.#messageDirectory(id, conversation), conversationId)
+      const location = (await this.#findMessages(files, [messageId])).get(messageId)
+      if (!location) throw new Error('消息不存在')
 
-    const messagePath = this.#messagePath(account.id, message)
-    const messages = this.#messagesInFile(account.id, messagePath)
-    const conversations = conversationChanged ? structuredClone(this.#database.conversations) : undefined
-    await this.#enqueueWrite(async () => {
-      await this.#writeJsonLines(messagePath, messages)
-      if (conversations) await this.#writeJson(this.#conversationsPath(account.id), conversations)
-    })
-    return structuredClone(message)
+      const updated = this.#mergeMessage(location.message, patch)
+      const [latest] = updated.content === conversation.lastMessage ? [] : await this.#readLatest(files, 1)
+      await this.#rewriteMessages(location.path, new Map([[messageId, updated]]))
+      if (latest?.message.id === messageId && conversation.lastMessage !== updated.content) {
+        conversation.lastMessage = updated.content
+        await this.#writeJson(this.#conversationsPath(id), conversations)
+      }
+      return updated
+    }, undefined, accountId)
+    if (!updated) throw new Error('尚未选择 Bot 账号')
+    return updated
   }
 
   async updateMessages(
     conversationId: string,
     updates: Array<{ messageId: string; patch: Partial<StoredMessage> }>,
+    accountId = this.#registry.selectedAccountId,
   ): Promise<StoredMessage[]> {
-    const account = this.getActiveAccount()
-    if (!account) throw new Error('尚未选择 Bot 账号')
-    const changed: StoredMessage[] = []
-    const paths = new Set<string>()
-    for (const update of updates) {
-      const message = this.getMessage(conversationId, update.messageId)
-      if (!message) continue
-      Object.assign(message, update.patch, { id: message.id, conversationId: message.conversationId })
-      changed.push(structuredClone(message))
-      paths.add(this.#messagePath(account.id, message))
-    }
-    if (changed.length) {
-      const files = [...paths].map((path) => ({ path, messages: this.#messagesInFile(account.id, path) }))
-      await this.#enqueueWrite(async () => {
-        for (const file of files) await this.#writeJsonLines(file.path, file.messages)
-      })
-    }
-    return changed
-  }
-
-  async updateConversation(id: string, patch: Partial<Conversation>): Promise<Conversation> {
-    const conversation = this.getConversation(id)
-    if (!conversation) throw new Error('会话不存在')
-    Object.assign(conversation, patch, { id: conversation.id })
-    await this.#persistConversations()
-    return structuredClone(conversation)
-  }
-
-  async #loadActiveDatabase(): Promise<void> {
-    const account = this.getActiveAccount()
-    if (!account) {
-      this.#database = structuredClone(EMPTY_DATABASE)
-      return
-    }
-    const conversations = await this.#readJson<Conversation[]>(this.#conversationsPath(account.id), [])
-    const messages = await this.#readMessages(account.id)
-    for (const message of messages) {
-      if (message.direction === 'incoming' && !message.senderOpenid && message.senderId !== 'unknown') {
-        message.senderOpenid = message.senderId
+    if (!accountId) throw new Error('尚未选择 Bot 账号')
+    return this.#withAccount(async (id) => {
+      const files = await this.#messageFiles(id, conversationId)
+      const locations = await this.#findMessages(files, updates.map((update) => update.messageId))
+      const replacements = new Map<string, Map<string, StoredMessage>>()
+      const changed: StoredMessage[] = []
+      for (const { messageId, patch } of updates) {
+        const location = locations.get(messageId)
+        if (!location) continue
+        const messages = replacements.get(location.path) ?? new Map<string, StoredMessage>()
+        const updated = this.#mergeMessage(messages.get(messageId) ?? location.message, patch)
+        messages.set(messageId, updated)
+        replacements.set(location.path, messages)
+        changed.push(updated)
       }
-    }
-    this.#database = { conversations, messages }
+      for (const [path, messages] of replacements) await this.#rewriteMessages(path, messages)
+      return changed
+    }, [], accountId)
   }
 
-  async #persistConversations(): Promise<void> {
-    const account = this.getActiveAccount()
-    if (!account) throw new Error('尚未选择 Bot 账号')
-    const conversations = structuredClone(this.#database.conversations)
-    await this.#enqueueWrite(() => this.#writeJson(this.#conversationsPath(account.id), conversations))
+  async updateConversation(
+    id: string,
+    patch: Partial<Conversation>,
+    accountId = this.#registry.selectedAccountId,
+  ): Promise<Conversation> {
+    if (!accountId) throw new Error('尚未选择 Bot 账号')
+    const updated = await this.#withAccount<Conversation | undefined>(async (activeId) => {
+      const conversations = await this.#readConversations(activeId)
+      const conversation = conversations.find((item) => item.id === id)
+      if (!conversation) throw new Error('会话不存在')
+      Object.assign(conversation, patch, { id })
+      await this.#writeJson(this.#conversationsPath(activeId), conversations)
+      return conversation
+    }, undefined, accountId)
+    if (!updated) throw new Error('尚未选择 Bot 账号')
+    return updated
   }
 
-  async #enqueueWrite(task: () => Promise<void>): Promise<void> {
-    const write = this.#writeQueue.then(task)
-    this.#writeQueue = write.catch(() => undefined)
-    await write
+  async #saveRegistry(registry: AccountRegistry): Promise<void> {
+    await this.#writeJson(this.accountsPath, registry)
+    if (registry.selectedAccountId !== this.#registry.selectedAccountId) this.#recentIncoming.clear()
+    this.#registry = registry
+  }
+
+  #withAccount<T>(
+    task: (accountId: string) => Promise<T>,
+    empty: NoInfer<T>,
+    accountId = this.#registry.selectedAccountId,
+  ): Promise<T> {
+    return this.#enqueue(async () => {
+      if (accountId !== this.#registry.selectedAccountId) throw new Error('Bot 账号已切换，请重新操作')
+      return accountId ? task(accountId) : empty
+    })
+  }
+
+  #enqueue<T>(task: () => Promise<T>): Promise<T> {
+    // 查询会读取多个文件，和本地写入串行以免读到半条追加记录。
+    const result = this.#diskQueue.then(task)
+    this.#diskQueue = result.then(() => undefined, () => undefined)
+    return result
   }
 
   #conversationsPath(accountId: string): string {
     return join(this.dataDirectory, 'bots', accountId, 'conversations.json')
   }
 
-  #messagePath(accountId: string, message: StoredMessage): string {
-    const conversation = this.getConversation(message.conversationId)
-    if (!conversation) throw new Error(`消息所属会话不存在：${message.conversationId}`)
+  #readConversations(accountId: string): Promise<Conversation[]> {
+    return this.#readJson(this.#conversationsPath(accountId), [])
+  }
+
+  #messageDirectory(accountId: string, conversation: Conversation): string {
     const category = conversation.type === 'group' ? 'groups' : 'users'
-    const targetDirectory = `id_${encodeURIComponent(conversation.targetId)}`
-    return join(
-      this.dataDirectory,
-      'bots',
-      accountId,
-      'messages',
-      category,
-      targetDirectory,
-      `${this.#messageDate(message.timestamp)}.jsonl`,
-    )
+    return join(this.dataDirectory, 'bots', accountId, 'messages', category, 'id_' + encodeURIComponent(conversation.targetId))
+  }
+
+  async #messageFiles(accountId: string, conversationId: string): Promise<MessagePartition[]> {
+    const conversations = await this.#readConversations(accountId)
+    const conversation = conversations.find((item) => item.id === conversationId)
+    return conversation ? this.#messageFilesIn(this.#messageDirectory(accountId, conversation), conversationId) : []
+  }
+
+  async #messageFilesIn(directory: string, conversationId: string): Promise<MessagePartition[]> {
+    try {
+      const entries = await readdir(directory, { withFileTypes: true })
+      return entries
+        .filter((entry) => entry.isFile() && /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(entry.name))
+        .map((entry) => entry.name)
+        .sort()
+        .reverse()
+        .map((name) => ({ path: join(directory, name), conversationId }))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw error
+    }
   }
 
   #messageDate(timestamp: number): string {
     const date = new Date(timestamp)
-    if (Number.isNaN(date.getTime())) throw new Error(`消息时间无效：${timestamp}`)
+    if (Number.isNaN(date.getTime())) throw new Error('消息时间无效：' + timestamp)
     const parts = Object.fromEntries(
       MESSAGE_DATE_FORMATTER.formatToParts(date).map((part) => [part.type, part.value]),
     )
-    return `${parts.year}-${parts.month}-${parts.day}`
+    return parts.year + '-' + parts.month + '-' + parts.day
   }
 
-  #messagesInFile(accountId: string, path: string): StoredMessage[] {
-    return this.#database.messages
-      .filter((message) => this.#messagePath(accountId, message) === path)
-      .map((message) => structuredClone(message))
+  async *#readMessageFile(path: string, conversationId?: string): AsyncGenerator<StoredMessage> {
+    const handle = await open(path, 'r')
+    const input = handle.createReadStream({ encoding: 'utf8' })
+    const lines = createInterface({ input, crlfDelay: Infinity })
+    let lineNumber = 0
+    try {
+      for await (const line of lines) {
+        lineNumber += 1
+        if (!line.trim()) continue
+        let message: StoredMessage
+        try {
+          message = JSON.parse(line) as StoredMessage
+        } catch (error) {
+          throw new Error('聊天记录解析失败：' + path + ':' + lineNumber, { cause: error })
+        }
+        if (conversationId && message.conversationId !== conversationId) continue
+        if (message.direction === 'incoming' && !message.senderOpenid && message.senderId !== 'unknown') {
+          message.senderOpenid = message.senderId
+        }
+        yield message
+      }
+    } finally {
+      lines.close()
+      input.destroy()
+      await handle.close()
+    }
   }
 
-  async #readMessages(accountId: string): Promise<StoredMessage[]> {
-    const root = join(this.dataDirectory, 'bots', accountId, 'messages')
-    const messages: StoredMessage[] = []
-    for (const category of ['groups', 'users']) {
-      const categoryPath = join(root, category)
-      for (const target of await this.#readDirectory(categoryPath)) {
-        if (!target.isDirectory()) continue
-        const targetPath = join(categoryPath, target.name)
-        for (const file of await this.#readDirectory(targetPath)) {
-          if (!file.isFile() || !file.name.endsWith('.jsonl')) continue
-          const path = join(targetPath, file.name)
-          const lines = (await readFile(path, 'utf8')).split(/\r?\n/)
-          for (let index = 0; index < lines.length; index += 1) {
-            const line = lines[index].trim()
-            if (!line) continue
-            try {
-              messages.push(JSON.parse(line) as StoredMessage)
-            } catch (error) {
-              throw new Error(`聊天记录解析失败：${path}:${index + 1}`, { cause: error })
-            }
-          }
+  async #findMessages(files: MessagePartition[], ids: string[]): Promise<Map<string, MessageLocation>> {
+    const remaining = new Set(ids)
+    const found = new Map<string, MessageLocation>()
+    for (const { path, conversationId } of files) {
+      if (!remaining.size) break
+      for await (const message of this.#readMessageFile(path, conversationId)) {
+        if (!remaining.delete(message.id)) continue
+        found.set(message.id, { path, message })
+        if (!remaining.size) break
+      }
+    }
+    return found
+  }
+
+  async #readLatest(files: MessagePartition[], count: number, before?: MessageLocation): Promise<MessageLocation[]> {
+    const result: MessageLocation[] = []
+    for (const { path, conversationId } of files) {
+      if (before && path > before.path) continue
+      const remaining = count - result.length
+      const batch: StoredMessage[] = []
+      for await (const message of this.#readMessageFile(path, conversationId)) {
+        if (before && path === before.path && compareMessages(message, before.message) >= 0) continue
+        batch.push(message)
+        // 网关事件是异步保存的，同一天的行顺序可能和消息时间不同。
+        if (batch.length === remaining * 2) {
+          batch.sort((a, b) => compareMessages(b, a))
+          batch.length = remaining
+        }
+      }
+      batch.sort((a, b) => compareMessages(b, a))
+      result.push(...batch.slice(0, remaining).map((message) => ({ path, message })))
+      if (result.length === count) break
+    }
+    return result
+  }
+
+  async #readRange(files: MessagePartition[], first: MessageLocation, before: MessageLocation): Promise<MessageLocation[]> {
+    const result: MessageLocation[] = []
+    for (const { path, conversationId } of files) {
+      if (path > before.path || path < first.path) continue
+      for await (const message of this.#readMessageFile(path, conversationId)) {
+        if (compareMessages(message, first.message) >= 0 && compareMessages(message, before.message) < 0) {
+          result.push({ path, message })
         }
       }
     }
-    return messages.sort((a, b) => a.timestamp - b.timestamp || a.id.localeCompare(b.id))
+    return result.sort((a, b) => compareMessages(b.message, a.message))
   }
 
-  async #readDirectory(path: string) {
+  async #referenceIndexes(files: MessagePartition[], sources: StoredMessage[], depth = REFERENCE_DEPTH - 1): Promise<MessageIndexes> {
+    const indexes: MessageIndexes = { byId: new Map(), byIdx: new Map() }
+    const searchedIndexes = new Set<string>()
+    const searchedIds = new Set<string>()
+    for (let level = 0; level < depth && sources.length; level += 1) {
+      const pendingIndexes = new Set<string>()
+      const pendingIds = new Set<string>()
+      for (const source of sources) {
+        const key = referenceKey(source)
+        if (!key) continue
+        if (!searchedIndexes.has(key.index)) pendingIndexes.add(key.index)
+        if (key.allowId && !searchedIds.has(key.index) && !indexes.byIdx.has(key.index)) pendingIds.add(key.index)
+      }
+      if (!pendingIndexes.size && !pendingIds.size) break
+      for (const key of pendingIndexes) searchedIndexes.add(key)
+      for (const key of pendingIds) searchedIds.add(key)
+
+      for (const { path, conversationId } of files) {
+        if (!pendingIndexes.size && !pendingIds.size) break
+        const matchedIndexes = new Set<string>()
+        for await (const message of this.#readMessageFile(path, conversationId)) {
+          if (message.msgIdx && pendingIndexes.has(message.msgIdx)) {
+            const previous = indexes.byIdx.get(message.msgIdx)
+            if (!previous || compareMessages(message, previous) > 0) indexes.byIdx.set(message.msgIdx, message)
+            matchedIndexes.add(message.msgIdx)
+          }
+          if (pendingIds.delete(message.id)) indexes.byId.set(message.id, message)
+        }
+        for (const index of matchedIndexes) {
+          pendingIndexes.delete(index)
+          pendingIds.delete(index)
+        }
+      }
+      sources = sources.flatMap((source) => {
+        const target = resolveReference(source, indexes)
+        return target && target.status !== 'recalled' ? [target] : []
+      })
+    }
+    return indexes
+  }
+
+  #mergeMessage(message: StoredMessage, patch: Partial<StoredMessage>): StoredMessage {
+    return { ...message, ...patch, id: message.id, conversationId: message.conversationId, timestamp: message.timestamp }
+  }
+
+  async #appendMessage(path: string, message: StoredMessage, accountId: string, conversations: Conversation[]): Promise<void> {
+    await mkdir(dirname(path), { recursive: true })
+    const file = await open(path, 'a+', 0o600)
     try {
-      return await readdir(path, { withFileTypes: true })
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
-      throw error
+      const { size } = await file.stat()
+      const tail = Buffer.alloc(1)
+      if (size) await file.read(tail, 0, 1, size - 1)
+      const separator = size && tail[0] !== 10 ? '\n' : ''
+      try {
+        await file.appendFile(separator + JSON.stringify(message) + '\n', 'utf8')
+        await this.#writeJson(this.#conversationsPath(accountId), conversations)
+      } catch (error) {
+        try {
+          await file.truncate(size)
+        } catch (rollbackError) {
+          throw new AggregateError([error, rollbackError], '追加消息失败且无法恢复原文件长度')
+        }
+        throw error
+      }
+    } finally {
+      await file.close()
+    }
+  }
+
+  async *#updatedLines(path: string, replacements: Map<string, StoredMessage>): AsyncGenerator<string> {
+    for await (const message of this.#readMessageFile(path)) {
+      const replacement = replacements.get(message.id)
+      yield JSON.stringify(replacement?.conversationId === message.conversationId ? replacement : message) + '\n'
+    }
+  }
+
+  async #rewriteMessages(path: string, replacements: Map<string, StoredMessage>): Promise<void> {
+    const temporaryPath = path + '.' + randomUUID() + '.tmp'
+    try {
+      const lines = Readable.from(this.#updatedLines(path, replacements))
+      await pipeline(lines, createWriteStream(temporaryPath, { flags: 'wx', mode: 0o600 }))
+      await rename(temporaryPath, path)
+    } finally {
+      await unlink(temporaryPath).catch(() => undefined)
     }
   }
 
@@ -453,24 +638,14 @@ export class JsonStore {
     }
   }
 
-  async #appendJsonLine(path: string, value: unknown): Promise<void> {
-    await mkdir(dirname(path), { recursive: true })
-    await appendFile(path, `${JSON.stringify(value)}\n`, { encoding: 'utf8', mode: 0o600 })
-  }
-
-  async #writeJsonLines(path: string, messages: StoredMessage[]): Promise<void> {
-    const body = messages.map((message) => JSON.stringify(message)).join('\n')
-    await this.#writeText(path, body ? `${body}\n` : '')
-  }
-
   async #writeJson(path: string, value: unknown): Promise<void> {
-    await this.#writeText(path, `${JSON.stringify(value, null, 2)}\n`)
-  }
-
-  async #writeText(path: string, value: string): Promise<void> {
     await mkdir(dirname(path), { recursive: true })
-    const temporaryPath = `${path}.tmp`
-    await writeFile(temporaryPath, value, { encoding: 'utf8', mode: 0o600 })
-    await rename(temporaryPath, path)
+    const temporaryPath = path + '.' + randomUUID() + '.tmp'
+    try {
+      await writeFile(temporaryPath, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      await rename(temporaryPath, path)
+    } finally {
+      await unlink(temporaryPath).catch(() => undefined)
+    }
   }
 }

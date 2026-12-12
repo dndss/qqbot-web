@@ -202,12 +202,13 @@ function forwardPart(message: StoredMessage): ForwardMessagePart | undefined {
   return message.parts?.find((part): part is ForwardMessagePart => part.type === 'forward')
 }
 
-function scheduleForwardImageCache(conversationId: string, accountId: string): void {
+function scheduleForwardImageCache(conversationId: string, accountId: string, latestMessages?: StoredMessage[]): void {
   const key = `${accountId}:${conversationId}`
   if (forwardCacheRequests.has(key)) return
   const request = (async () => {
     const updates: Array<{ messageId: string; patch: Partial<StoredMessage> }> = []
-    for (const message of store.listMessages(conversationId, 200)) {
+    const messages = latestMessages ?? await store.listMessages(conversationId, 200)
+    for (const message of messages) {
       if (store.getActiveAccount()?.id !== accountId) return
       const forward = forwardPart(message)
       if (!forward || !hasUncachedForwardImages(forward)) continue
@@ -220,7 +221,8 @@ function scheduleForwardImageCache(conversationId: string, accountId: string): v
       })
     }
     if (!updates.length || store.getActiveAccount()?.id !== accountId) return
-    const changed = await store.updateMessages(conversationId, updates)
+    const changed = await store.updateMessages(conversationId, updates, accountId)
+    if (store.getActiveAccount()?.id !== accountId) return
     for (const message of changed) publish('message-update', message)
   })().catch((error) => {
     console.warn(`[ForwardCache] 缓存会话 ${conversationId} 的合并消息图片失败：${errorMessage(error)}`)
@@ -228,18 +230,28 @@ function scheduleForwardImageCache(conversationId: string, accountId: string): v
   forwardCacheRequests.set(key, request)
 }
 
-async function prepareConversationMessages(conversationId: string, limit: number, before?: string, through?: string): Promise<MessagePage> {
-  const accountId = store.getActiveAccount()?.id
-  const page = store.listMessagesPage(conversationId, limit, before, through)
+async function prepareConversationMessages(
+  conversationId: string,
+  limit: number,
+  before?: string,
+  through?: string,
+  accountId = store.getActiveAccount()?.id ?? null,
+): Promise<MessagePage> {
+  let page = await store.listMessagesPage(conversationId, limit, before, through, accountId)
   if (!accountId) return page
   const upgrades = page.messages.flatMap((message) => {
     if (forwardPart(message)) return []
     const parsed = parseForwardText(message.content)
     return parsed ? [{ messageId: message.id, patch: { parts: [parsed] } }] : []
   })
-  if (upgrades.length) await store.updateMessages(conversationId, upgrades)
-  scheduleForwardImageCache(conversationId, accountId)
-  return store.listMessagesPage(conversationId, limit, before, through)
+  if (store.getActiveAccount()?.id !== accountId) throw new Error('Bot 账号已切换，请重新操作')
+  if (upgrades.length) {
+    await store.updateMessages(conversationId, upgrades, accountId)
+    page = await store.listMessagesPage(conversationId, limit, before, through, accountId)
+  }
+  if (store.getActiveAccount()?.id !== accountId) throw new Error('Bot 账号已切换，请重新操作')
+  scheduleForwardImageCache(conversationId, accountId, !before && !through && limit === 200 ? page.messages : undefined)
+  return page
 }
 
 function messageSceneIndexes(event: IncomingMessageLike): { msgIdx?: string; refMsgIdx?: string } {
@@ -260,7 +272,7 @@ async function getGroupProfile(
   groupOpenid: string,
   options: { force?: boolean } = {},
 ): Promise<Partial<Conversation>> {
-  const existing = store.getConversation(`group:${groupOpenid}`)
+  const existing = await store.getConversation(`group:${groupOpenid}`)
   if (!options.force && (existing?.groupMemberCount !== undefined || existing?.description || existing?.category || existing?.tags?.length)) {
     return {
       title: existing.title,
@@ -300,7 +312,7 @@ async function getGroupBotState(
   groupOpenid: string,
   options: { force?: boolean; tolerateFailure?: boolean } = {},
 ): Promise<GroupBotState | undefined> {
-  const existing = store.getConversation(`group:${groupOpenid}`)?.botState
+  const existing = (await store.getConversation(`group:${groupOpenid}`))?.botState
   if (existing && !options.force) return existing
 
   const pending = groupBotStateRequests.get(groupOpenid)
@@ -376,7 +388,7 @@ async function normalizeIncoming(event: IncomingMessageLike, accountId: string):
   }
 
   const conversationId = `${type}:${targetId}`
-  const userProfile = type === 'private' ? store.getConversation(conversationId)?.userProfile : undefined
+  const userProfile = type === 'private' ? (await store.getConversation(conversationId))?.userProfile : undefined
   if (userProfile) title = userProfile.username || title
   const timestamp = event.timestamp ? event.timestamp * 1000 : Date.now()
   const parts = await normalizeMessageParts(event, accountId)
@@ -420,8 +432,10 @@ async function handleIncoming(event: IncomingMessageLike, accountId: string): Pr
   const normalized = await normalizeIncoming(event, accountId)
   if (accountId !== botAccountId || accountId !== store.getActiveAccount()?.id) return
   if (!normalized) return
-  await store.addMessage(normalized.conversation, normalized.message)
-  publish('message', { ...normalized, conversation: store.getConversation(normalized.conversation.id), message: store.withMessageReference(normalized.message) })
+  const conversation = await store.addMessage(normalized.conversation, normalized.message, accountId)
+  if (!conversation || accountId !== store.getActiveAccount()?.id) return
+  const message = await store.withMessageReference(normalized.message, accountId)
+  if (accountId === store.getActiveAccount()?.id) publish('message', { conversation, message })
 }
 
 async function connectBot(): Promise<void> {
@@ -613,9 +627,15 @@ async function receiveMediaUpload(request: IncomingMessage, type: MediaMessageTy
   }
 }
 
-async function sendMessage(conversation: Conversation, input: SendMessageInput): Promise<StoredMessage> {
+async function sendMessage(
+  conversation: Conversation,
+  input: SendMessageInput,
+  accountId = store.getActiveAccount()?.id ?? null,
+): Promise<StoredMessage> {
   if (!bot || connectionState !== 'connected') throw new Error('机器人尚未连接')
-  const replyTarget = input.reply ? store.getMessage(conversation.id, input.reply.messageId) : undefined
+  const instance = bot
+  const replyTarget = input.reply ? await store.getMessage(conversation.id, input.reply.messageId, accountId) : undefined
+  if (bot !== instance || accountId !== store.getActiveAccount()?.id) throw new Error('Bot 账号已切换，请重新操作')
   if (input.reply && !replyTarget) throw new Error('回复的消息不存在')
   if (input.reply?.quote && !replyTarget?.msgIdx) throw new Error('该消息没有引用索引，无法引用回复')
   const source = replyTarget ? { id: replyTarget.id, msg_idx: replyTarget.msgIdx } : undefined
@@ -631,14 +651,13 @@ async function sendMessage(conversation: Conversation, input: SendMessageInput):
   let result: { id?: string; timestamp?: number; ext_info?: { ref_idx?: string } }
   switch (conversation.type) {
     case 'private':
-      result = await bot.sendPrivateMessage(conversation.targetId, sendable, source, { quote: input.reply?.quote === true })
+      result = await instance.sendPrivateMessage(conversation.targetId, sendable, source, { quote: input.reply?.quote === true })
       break
     case 'group':
-      result = await bot.sendGroupMessage(conversation.targetId, sendable, source, { quote: input.reply?.quote === true })
+      result = await instance.sendGroupMessage(conversation.targetId, sendable, source, { quote: input.reply?.quote === true })
       break
   }
 
-  const accountId = store.getActiveAccount()?.id
   const localUrl = input.media?.type === 'image' && input.media.local && accountId
     ? await mediaCache.storeLocalImage(accountId, input.media.source)
     : undefined
@@ -659,7 +678,7 @@ async function sendMessage(conversation: Conversation, input: SendMessageInput):
     id: result.id || randomUUID(),
     conversationId: conversation.id,
     direction: 'outgoing',
-    senderId: bot.self_id || 'bot',
+    senderId: instance.self_id || 'bot',
     senderName: '机器人',
     content: [input.content, mediaLabel].filter(Boolean).join(' ').trim(),
     parts,
@@ -668,14 +687,20 @@ async function sendMessage(conversation: Conversation, input: SendMessageInput):
     timestamp: result.timestamp ? result.timestamp * 1000 : Date.now(),
     status: 'sent',
   }
-  await store.addMessage(conversation, message)
-  publish('message', { conversation: store.getConversation(conversation.id), message })
+  const saved = await store.addMessage(conversation, message, accountId)
+  if (saved && accountId === store.getActiveAccount()?.id) publish('message', { conversation: saved, message })
   return message
 }
 
-async function recallMessage(conversation: Conversation, messageId: string): Promise<StoredMessage> {
+async function recallMessage(
+  conversation: Conversation,
+  messageId: string,
+  accountId = store.getActiveAccount()?.id ?? null,
+): Promise<StoredMessage> {
   if (!bot || connectionState !== 'connected') throw new Error('机器人尚未连接')
-  const message = store.getMessage(conversation.id, messageId)
+  const instance = bot
+  const message = await store.getMessage(conversation.id, messageId, accountId)
+  if (bot !== instance || accountId !== store.getActiveAccount()?.id) throw new Error('Bot 账号已切换，请重新操作')
   if (!message) throw new Error('消息不存在')
   if (message.status === 'recalled') return message
   if (message.direction === 'incoming') {
@@ -687,18 +712,19 @@ async function recallMessage(conversation: Conversation, messageId: string): Pro
     if (!botState || !['owner', 'admin'].includes(botState.memberRole)) {
       throw new Error('机器人不是该群的群主或管理员，无法撤回群成员消息')
     }
-    const updatedConversation = await store.updateConversation(conversation.id, { botState })
-    publish('conversation', updatedConversation)
+    const updatedConversation = await store.updateConversation(conversation.id, { botState }, accountId)
+    if (accountId === store.getActiveAccount()?.id) publish('conversation', updatedConversation)
   }
+  if (bot !== instance || accountId !== store.getActiveAccount()?.id) throw new Error('Bot 账号已切换，请重新操作')
   const recalled = conversation.type === 'private'
-    ? await bot.recallPrivateMessage(conversation.targetId, message.id)
-    : await bot.recallGroupMessage(conversation.targetId, message.id)
+    ? await instance.recallPrivateMessage(conversation.targetId, message.id)
+    : await instance.recallGroupMessage(conversation.targetId, message.id)
   if (!recalled) throw new Error('QQ 接口未确认消息撤回成功')
   const updated = await store.updateMessage(conversation.id, message.id, {
     status: 'recalled',
     recalledAt: Date.now(),
-  })
-  publish('message-update', updated)
+  }, accountId)
+  if (accountId === store.getActiveAccount()?.id) publish('message-update', updated)
   return updated
 }
 
@@ -706,21 +732,25 @@ async function setMemberMute(
   conversation: Conversation,
   messageId: string,
   durationMinutes: number,
+  accountId = store.getActiveAccount()?.id ?? null,
 ): Promise<{ ok: true; mutedUntil: string | null }> {
   if (!bot || connectionState !== 'connected') throw new Error('机器人尚未连接')
   if (conversation.type !== 'group') throw new Error('只有群聊支持成员禁言')
-  const message = store.getMessage(conversation.id, messageId)
+  const instance = bot
+  const message = await store.getMessage(conversation.id, messageId, accountId)
+  if (bot !== instance || accountId !== store.getActiveAccount()?.id) throw new Error('Bot 账号已切换，请重新操作')
   if (!message?.senderOpenid || message.direction !== 'incoming') throw new Error('无法确定该群成员的 OpenID')
   if (!Number.isFinite(durationMinutes) || durationMinutes < 0 || durationMinutes > 43_200) {
     throw new Error('禁言时长必须在 1 到 43200 分钟之间，解除禁言请使用 0')
   }
 
-  const setting = await bot.getGroupRestrictChatSetting(conversation.targetId)
+  const setting = await instance.getGroupRestrictChatSetting(conversation.targetId)
   const alreadyMuted = setting.members.some((member) => member.member_openid === message.senderOpenid)
   const mutedUntil = durationMinutes === 0
     ? null
     : new Date(Date.now() + durationMinutes * 60_000).toISOString()
-  await bot.setGroupMemberMuteState(conversation.targetId, [{
+  if (bot !== instance || accountId !== store.getActiveAccount()?.id) throw new Error('Bot 账号已切换，请重新操作')
+  await instance.setGroupMemberMuteState(conversation.targetId, [{
     op: durationMinutes === 0 ? 'del' : alreadyMuted ? 'update' : 'add',
     member_openid: message.senderOpenid,
     mute_expire_at: mutedUntil ?? '',
@@ -785,7 +815,7 @@ async function refreshUserProfile(conversation: Conversation, accountId: string)
       },
       ...(info.username ? { title: info.username } : {}),
       ...(info.avatar ? { avatarUrl: info.avatar } : {}),
-    })
+    }, accountId)
     assertCurrentOperation(instance, accountId, operation)
     publish('conversation', updated)
     return updated
@@ -801,11 +831,12 @@ async function refreshUserProfile(conversation: Conversation, accountId: string)
 async function removeGroupMember(conversation: Conversation, messageId: string, accountId: string): Promise<{ ok: true }> {
   const instance = requireCurrentBot(accountId)
   if (conversation.type !== 'group') throw new Error('只有群聊支持移除成员')
-  const message = store.getMessage(conversation.id, messageId)
+  const operation = connectionOperation
+  const message = await store.getMessage(conversation.id, messageId, accountId)
+  assertCurrentOperation(instance, accountId, operation)
   if (!message?.senderOpenid || message.direction !== 'incoming') throw new Error('无法确定该群成员的 OpenID')
   if (message.roles?.some((role) => role === 'owner' || role === 'admin')) throw new Error('不能移除群主或管理员')
   if (message.senderOpenid === conversation.botState?.memberOpenid) throw new Error('不能移除机器人自己')
-  const operation = connectionOperation
   const key = JSON.stringify([accountId, conversation.targetId, message.senderOpenid])
   if (memberRemovalRequests.has(key)) throw new Error('正在移除该成员，请勿重复操作')
   checkApiInterval(memberRemovalCallTimes, instance, 2_000)
@@ -879,7 +910,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     if (accountId && !current) throw new Error('Bot 账号不存在')
     await disconnectBot()
     const saved = await store.saveAccount({ appid, secret, sandbox: payload.sandbox === true, name }, accountId)
-    publish('reset', { accounts: store.listAccounts(), conversations: store.listConversations(), status: statusPayload() })
+    publish('reset', { accounts: store.listAccounts(), conversations: await store.listConversations(), status: statusPayload() })
     sendJson(response, 200, { ok: true, accountId: saved.id })
     return true
   }
@@ -895,7 +926,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     if (!accountId) throw new Error('缺少 Bot 账号 ID')
     await disconnectBot()
     await store.selectAccount(accountId)
-    publish('reset', { accounts: store.listAccounts(), conversations: store.listConversations(), status: statusPayload() })
+    publish('reset', { accounts: store.listAccounts(), conversations: await store.listConversations(), status: statusPayload() })
     if (payload.connect !== false) {
       try {
         await connectBot()
@@ -903,7 +934,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
         // 连接错误已写入 status，账号切换本身仍然成功。
       }
     }
-    sendJson(response, 200, { accounts: store.listAccounts(), conversations: store.listConversations(), status: statusPayload() })
+    sendJson(response, 200, { accounts: store.listAccounts(), conversations: await store.listConversations(), status: statusPayload() })
     return true
   }
 
@@ -912,8 +943,8 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     const accountId = decodeURIComponent(accountDeleteMatch[1])
     if (store.getActiveAccount()?.id === accountId) await disconnectBot()
     await store.deleteAccount(accountId)
-    publish('reset', { accounts: store.listAccounts(), conversations: store.listConversations(), status: statusPayload() })
-    sendJson(response, 200, { accounts: store.listAccounts(), conversations: store.listConversations(), status: statusPayload() })
+    publish('reset', { accounts: store.listAccounts(), conversations: await store.listConversations(), status: statusPayload() })
+    sendJson(response, 200, { accounts: store.listAccounts(), conversations: await store.listConversations(), status: statusPayload() })
     return true
   }
 
@@ -942,34 +973,37 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
   }
 
   if (url.pathname === '/api/conversations' && request.method === 'GET') {
-    sendJson(response, 200, store.listConversations())
+    sendJson(response, 200, await store.listConversations())
     return true
   }
 
   const referenceMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/reference$/)
   if (referenceMatch && request.method === 'GET') {
+    const accountId = store.getActiveAccount()?.id ?? null
     const conversationId = decodeURIComponent(referenceMatch[1])
     const messageId = decodeURIComponent(referenceMatch[2])
-    if (!store.getMessage(conversationId, messageId)) {
+    const source = await store.getMessage(conversationId, messageId, accountId)
+    if (!source) {
       sendJson(response, 404, { error: '引用消息不存在' })
       return true
     }
-    const target = store.getMessageReference(conversationId, messageId)
+    const target = await store.getMessageReference(conversationId, messageId, accountId)
     if (!target) {
       sendJson(response, 404, { error: '原消息未保存在当前会话中，无法定位' })
       return true
     }
     const before = url.searchParams.get('before')?.trim() || undefined
-    const page = await prepareConversationMessages(conversationId, 200, before, target.id)
+    const page = await prepareConversationMessages(conversationId, 200, before, target.id, accountId)
     sendJson(response, 200, { ...page, messageId: target.id })
     return true
   }
 
   const conversationMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/(messages|read)$/)
   if (conversationMatch) {
+    const accountId = store.getActiveAccount()?.id ?? null
     const conversationId = decodeURIComponent(conversationMatch[1])
     const action = conversationMatch[2]
-    const conversation = store.getConversation(conversationId)
+    const conversation = await store.getConversation(conversationId, accountId)
     if (!conversation) {
       sendJson(response, 404, { error: '会话不存在' })
       return true
@@ -984,6 +1018,8 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
         conversationId,
         requestedLimit,
         before,
+        undefined,
+        accountId,
       ))
       return true
     }
@@ -1006,7 +1042,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
             ...(replyMessageId ? {
               reply: { messageId: replyMessageId, quote: url.searchParams.get('quote') === 'true' },
             } : {}),
-          }))
+          }, accountId))
         } finally {
           await unlink(temporaryPath).catch(() => undefined)
         }
@@ -1039,11 +1075,11 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
         content: isMediaMessageType(messageType) ? '' : content,
         ...(media ? { media } : {}),
         ...(replyMessageId ? { reply: { messageId: replyMessageId, quote: replyRecord?.quote === true } } : {}),
-      }))
+      }, accountId))
       return true
     }
     if (action === 'read' && request.method === 'POST') {
-      await store.markRead(conversationId)
+      await store.markRead(conversationId, accountId)
       sendJson(response, 200, { ok: true })
       return true
     }
@@ -1051,20 +1087,21 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
 
   const messageActionMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)$/)
   if (messageActionMatch && request.method === 'DELETE') {
+    const accountId = store.getActiveAccount()?.id ?? null
     const conversationId = decodeURIComponent(messageActionMatch[1])
     const messageId = decodeURIComponent(messageActionMatch[2])
-    const conversation = store.getConversation(conversationId)
+    const conversation = await store.getConversation(conversationId, accountId)
     if (!conversation) {
       sendJson(response, 404, { error: '会话不存在' })
       return true
     }
-    sendJson(response, 200, await recallMessage(conversation, messageId))
+    sendJson(response, 200, await recallMessage(conversation, messageId, accountId))
     return true
   }
 
   const userProfileMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/user-profile$/)
   if (userProfileMatch && request.method === 'POST') {
-    const conversation = store.getConversation(decodeURIComponent(userProfileMatch[1]))
+    const conversation = await store.getConversation(decodeURIComponent(userProfileMatch[1]))
     if (!conversation) {
       sendJson(response, 404, { error: '会话不存在' })
       return true
@@ -1076,7 +1113,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
 
   const memberRemoveMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/members\/([^/]+)\/remove$/)
   if (memberRemoveMatch && request.method === 'POST') {
-    const conversation = store.getConversation(decodeURIComponent(memberRemoveMatch[1]))
+    const conversation = await store.getConversation(decodeURIComponent(memberRemoveMatch[1]))
     if (!conversation) {
       sendJson(response, 404, { error: '会话不存在' })
       return true
@@ -1089,23 +1126,25 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
 
   const memberMuteMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/members\/([^/]+)\/mute$/)
   if (memberMuteMatch && request.method === 'POST') {
+    const accountId = store.getActiveAccount()?.id ?? null
     const conversationId = decodeURIComponent(memberMuteMatch[1])
     const messageId = decodeURIComponent(memberMuteMatch[2])
-    const conversation = store.getConversation(conversationId)
+    const conversation = await store.getConversation(conversationId, accountId)
     if (!conversation) {
       sendJson(response, 404, { error: '会话不存在' })
       return true
     }
     const payload = await readJson(request)
     const durationMinutes = Number(payload.durationMinutes)
-    sendJson(response, 200, await setMemberMute(conversation, messageId, durationMinutes))
+    sendJson(response, 200, await setMemberMute(conversation, messageId, durationMinutes, accountId))
     return true
   }
 
   const botStateMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/bot-state$/)
   if (botStateMatch && request.method === 'POST') {
+    const accountId = store.getActiveAccount()?.id ?? null
     const conversationId = decodeURIComponent(botStateMatch[1])
-    const conversation = store.getConversation(conversationId)
+    const conversation = await store.getConversation(conversationId, accountId)
     if (!conversation) {
       sendJson(response, 404, { error: '会话不存在' })
       return true
@@ -1115,8 +1154,8 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
       return true
     }
     const details = await getGroupDetails(conversation.targetId, { force: true })
-    const updated = await store.updateConversation(conversation.id, details)
-    publish('conversation', updated)
+    const updated = await store.updateConversation(conversation.id, details, accountId)
+    if (accountId === store.getActiveAccount()?.id) publish('conversation', updated)
     sendJson(response, 200, updated)
     return true
   }

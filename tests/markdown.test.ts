@@ -95,7 +95,7 @@ test('real server normalization and sends retain Markdown through persistence an
   assert.equal(message.content, content)
   assert.equal((events[0] as any).data.message.parts[0].type, 'markdown')
   await store.initialize()
-  assert.deepEqual(store.getMessage(conversation.id, message.id)?.parts, [{ type: 'markdown', text: content }])
+  assert.deepEqual((await store.getMessage(conversation.id, message.id))?.parts, [{ type: 'markdown', text: content }])
   const text = await api.sendMessage(conversation, { type: 'text', content: '**普通文本**' })
   assert.equal(text.parts[0].type, 'text')
 })
