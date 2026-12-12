@@ -648,9 +648,20 @@ function renderReplyPreview() {
   elements.replyPreviewContent.textContent = target.content
 }
 
-function closeSendOptions() {
-  elements.sendOptionsMenu.classList.add('hidden')
-  elements.sendOptionsButton.setAttribute('aria-expanded', 'false')
+const composerMenus = [
+  { button: elements.attachmentMenuButton, panel: elements.attachmentMenu },
+  { button: elements.sendOptionsButton, panel: elements.sendOptionsMenu },
+]
+
+function closeComposerMenus() {
+  for (const { button, panel } of composerMenus) {
+    panel.classList.add('hidden')
+    button.setAttribute('aria-expanded', 'false')
+  }
+}
+
+function getOpenComposerMenu() {
+  return composerMenus.find(({ panel }) => !panel.classList.contains('hidden'))
 }
 
 function clearAttachmentFields() {
@@ -681,11 +692,15 @@ function effectiveMessageType() {
 function renderSendOptions(mentionLocked) {
   for (const button of elements.sendOptionsMenu.querySelectorAll('[data-message-format]')) {
     const format = button.dataset.messageFormat
-    button.classList.toggle('selected', format === state.composerFormat)
+    const selected = format === state.composerFormat
+    button.classList.toggle('selected', selected)
+    button.setAttribute('aria-pressed', String(selected))
     button.disabled = mentionLocked && format !== 'markdown'
   }
   for (const button of elements.sendOptionsMenu.querySelectorAll('[data-send-shortcut]')) {
-    button.classList.toggle('selected', button.dataset.sendShortcut === state.sendShortcut)
+    const selected = button.dataset.sendShortcut === state.sendShortcut
+    button.classList.toggle('selected', selected)
+    button.setAttribute('aria-pressed', String(selected))
   }
 }
 
@@ -700,7 +715,7 @@ function resetComposer(clearText = false) {
     clearAttachmentFields()
   }
   renderReplyPreview()
-  closeSendOptions()
+  closeComposerMenus()
   updateComposerMode()
 }
 
@@ -717,7 +732,7 @@ function updateComposerMode() {
   const input = elements.messageInput
   elements.markdownPreviewToggle.classList.toggle('hidden', !canPreview)
   elements.markdownPreviewToggle.setAttribute('aria-pressed', String(previewOpen))
-  elements.markdownPreviewToggle.textContent = previewOpen ? '关闭预览' : '预览'
+  elements.markdownPreviewToggle.textContent = previewOpen ? '关闭 Markdown 预览' : '预览 Markdown'
   elements.markdownPreview.classList.toggle('hidden', !previewOpen)
   if (previewOpen && elements.markdownPreview.dataset.source !== input.value) {
     elements.markdownPreview.replaceChildren()
@@ -731,20 +746,20 @@ function updateComposerMode() {
   elements.charCounter.classList.toggle('hidden', !showTextInput || input.value.length < input.maxLength * 0.9)
   elements.charCounter.textContent = `${input.value.length}/${input.maxLength}`
   elements.messageInput.classList.toggle('hidden', !showTextInput)
+  elements.composerMediaLabel.classList.toggle('hidden', showTextInput)
   elements.mediaInputs.classList.toggle('hidden', !state.pendingMediaType)
   elements.mediaUrlRow.classList.toggle('hidden', state.pendingMediaSource !== 'url')
   elements.attachmentChip.classList.toggle('hidden', state.pendingMediaSource !== 'local' || !elements.mediaFile.files[0])
-  elements.composerModeBadge.classList.toggle('hidden', !canPreview)
-  elements.composerModeBadge.classList.toggle('locked', mentionLocked)
-  for (const tool of document.querySelectorAll('.media-tool')) {
-    tool.classList.toggle('active', tool.dataset.mediaType === state.pendingMediaType)
-    for (const button of tool.querySelectorAll('button')) button.disabled = mentionLocked
-  }
+  elements.sendOptionsButton.classList.toggle('format-markdown', canPreview)
+  elements.sendOptionsButton.title = canPreview ? '发送设置 · Markdown' : '发送设置'
+  elements.attachmentMenuButton.classList.toggle('has-attachment', Boolean(state.pendingMediaType))
+  elements.attachmentMenuButton.disabled = mentionLocked
+  if (mentionLocked && getOpenComposerMenu()?.panel === elements.attachmentMenu) closeComposerMenus()
   renderSendOptions(mentionLocked)
   const shortcutLabel = state.sendShortcut === 'enter' ? 'Enter' : 'Ctrl+Enter'
 
   if (!state.pendingMediaType && state.composerFormat === 'markdown') {
-    elements.messageInput.placeholder = '输入 Markdown 消息'
+    elements.messageInput.placeholder = '输入 Markdown'
     elements.composerHint.textContent = `${shortcutLabel} 发送`
     return
   }
@@ -757,9 +772,10 @@ function updateComposerMode() {
   elements.mediaFile.accept = rule.accept
   elements.mediaUrlLabel.textContent = `${rule.label} URL`
   if (textWithImage) {
-    elements.messageInput.placeholder = '输入普通消息，可附带一张图片'
+    elements.messageInput.placeholder = '添加图片说明'
     elements.composerHint.textContent = `普通图文 · 图片软限制 ${rule.softLimitMb} MB`
   } else {
+    elements.composerMediaLabel.textContent = `${rule.label}消息`
     elements.composerHint.textContent = `${rule.label}软限制 ${rule.softLimitMb} MB，硬限制 200 MB`
   }
 }
@@ -780,6 +796,7 @@ function validateSelectedFile(file, warnSoft = false, type = state.pendingMediaT
 }
 
 function showLocalAttachment(file) {
+  closeComposerMenus()
   const type = state.pendingMediaType
   elements.mediaFileName.textContent = file.name
   elements.attachmentMeta.textContent = `${mediaTypeRules[type].label} · ${(file.size / 1024 / 1024).toFixed(1)} MB`
@@ -824,6 +841,7 @@ function attachTransferredFile(files, imagesOnly = false) {
 }
 
 function beginMediaSelection(type, source) {
+  closeComposerMenus()
   clearAttachmentFields()
   state.pendingMediaType = type
   state.pendingMediaSource = source
@@ -1672,7 +1690,7 @@ function closeMobileChat() {
   setMobileDetailOpen(false)
   document.body.classList.remove('mobile-chat-open')
   closeContextMenu()
-  closeSendOptions()
+  closeComposerMenus()
 }
 
 function setMobileDetailOpen(open) {
@@ -1730,7 +1748,7 @@ window.addEventListener('popstate', (event) => {
   document.body.classList.toggle('mobile-chat-open', Boolean(event.state?.mobileChatOpen && state.selectedId && phoneLayout.matches))
   setMobileDetailOpen(Boolean(event.state?.mobileDetailOpen && state.selectedId && overlayDetails.matches))
   closeContextMenu()
-  closeSendOptions()
+  closeComposerMenus()
 })
 
 function showToast(message, isError = false) {
@@ -1933,25 +1951,35 @@ for (const button of document.querySelectorAll('[data-media-action]')) {
   })
 }
 
-elements.cancelAttachment.addEventListener('click', clearAttachment)
-elements.cancelMediaUrl.addEventListener('click', clearAttachment)
+for (const button of [elements.cancelAttachment, elements.cancelMediaUrl]) {
+  button.addEventListener('click', () => {
+    clearAttachment()
+    elements.attachmentMenuButton.focus()
+  })
+}
 
 elements.markdownPreviewToggle.addEventListener('click', () => {
   state.markdownPreviewOpen = !state.markdownPreviewOpen
   updateComposerMode()
+  closeComposerMenus()
+  elements.sendOptionsButton.focus()
 })
 
-elements.sendOptionsButton.addEventListener('click', () => {
-  const opening = elements.sendOptionsMenu.classList.contains('hidden')
-  elements.sendOptionsMenu.classList.toggle('hidden', !opening)
-  elements.sendOptionsButton.setAttribute('aria-expanded', String(opening))
-})
+for (const { button, panel } of composerMenus) {
+  button.addEventListener('click', () => {
+    const opening = panel.classList.contains('hidden')
+    closeComposerMenus()
+    if (!opening) return
+    panel.classList.remove('hidden')
+    button.setAttribute('aria-expanded', 'true')
+  })
+}
 
 for (const button of elements.sendOptionsMenu.querySelectorAll('[data-message-format]')) {
   button.addEventListener('click', () => {
     if (button.disabled) return
     state.composerFormat = button.dataset.messageFormat
-    closeSendOptions()
+    closeComposerMenus()
     updateComposerMode()
     if (!elements.messageInput.classList.contains('hidden')) elements.messageInput.focus()
   })
@@ -1961,8 +1989,9 @@ for (const button of elements.sendOptionsMenu.querySelectorAll('[data-send-short
   button.addEventListener('click', () => {
     state.sendShortcut = button.dataset.sendShortcut
     localStorage.setItem('qqbot-send-shortcut', state.sendShortcut)
-    closeSendOptions()
+    closeComposerMenus()
     updateComposerMode()
+    elements.sendOptionsButton.focus()
   })
 }
 
@@ -1989,6 +2018,10 @@ elements.mediaFile.addEventListener('change', () => {
     clearAttachment()
     showToast(error.message, true)
   }
+})
+
+elements.mediaFile.addEventListener('cancel', () => {
+  if (state.pendingMediaSource === 'local' && !elements.mediaFile.files.length) clearAttachment()
 })
 
 elements.messageInput.addEventListener('input', () => {
@@ -2028,16 +2061,23 @@ elements.cancelReply.addEventListener('click', () => {
 
 document.addEventListener('pointerdown', (event) => {
   if (!elements.contextMenu.contains(event.target)) closeContextMenu()
-  if (!elements.sendOptionsMenu.contains(event.target) && !elements.sendOptionsButton.contains(event.target)) closeSendOptions()
+  const menu = getOpenComposerMenu()
+  if (menu && !menu.panel.contains(event.target) && !menu.button.contains(event.target)) closeComposerMenus()
 })
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
+    const menu = getOpenComposerMenu()
+    if (menu) {
+      event.preventDefault()
+      closeComposerMenus()
+      menu.button.focus()
+      return
+    }
     if (document.body.classList.contains('mobile-detail-open')) {
       if (history.state?.mobileDetailOpen) history.back()
       else closeMobileDetail()
     }
     closeContextMenu()
-    closeSendOptions()
   }
 })
 window.addEventListener('resize', () => {
@@ -2067,6 +2107,12 @@ elements.messageList.addEventListener('load', (event) => {
     requestAnimationFrame(() => { elements.messageList.scrollTop = elements.messageList.scrollHeight })
   }
 }, true)
+
+new ResizeObserver(() => {
+  if (state.selectedId && state.followLatestMessage && isChatVisible()) {
+    elements.messageList.scrollTop = elements.messageList.scrollHeight
+  }
+}).observe(elements.composer)
 
 elements.messageList.addEventListener('click', (event) => {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
