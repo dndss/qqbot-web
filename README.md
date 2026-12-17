@@ -1,13 +1,15 @@
 # QQ Bot 消息工作台
 
-基于仓库内置 `qq-official-bot` SDK 的轻量 Web 消息工作台。它使用 QQ 官方机器人协议，不登录个人 QQ。
+基于腾讯 [KuiklyUI H5](https://github.com/Tencent-TDS/KuiklyUI/blob/main/docs/QuickStart/h5.md) 和仓库内置 `qq-official-bot` SDK 的 Web 消息工作台。界面参照 QQ 桌面端和手机端自行实现。它使用 QQ 官方机器人协议，不登录个人 QQ。
 
 ## 功能
 
 - 支持用手机 QQ 扫码授权机器人，也可手动填写 AppID 和 App Secret
 - WebSocket 连接 QQ 官方网关
 - 接收群聊和 C2C 私聊消息
-- 类 QQ 的会话列表与聊天界面
+- 电脑端支持左侧导航、会话列表、聊天和可收起的详情栏。手机端使用底部导航，聊天、详情页可逐级返回。
+- 「消息」按会话顺序显示，可以按群聊、私聊和未读筛选。「联系人」按名称排列机器人已有的会话，不读取个人 QQ 好友名单。
+- 支持深色主题、表情输入和桌面端快捷选图
 - 向已有会话发送普通文本、Raw Markdown、图片、视频、语音和普通文件；普通消息支持文本与一张图片组合发送
 - 收到的文本（包括已保存的历史消息）和明确标记为 Markdown 的发送消息在前端渲染标题、粗斜体、列表、引用、代码块、表格、链接和图片；连续的文本和 @ 在同一 Markdown 上下文渲染，保留 @ 名称。普通模式发送的文本保持原样，复制整条消息仍保留源码；不修改 SDK 或历史存储。
 - 兼容 QQ 的 `![#宽 #高](url)`、`![说明 #宽px #高px](url)` 图片尺寸和 `<qqbot-at-user id="openid" />`。`mqqapi://aio/inlinecmd?command=...` 菜单显示为按钮，点击只将解码后的命令插入输入框光标位置，不自动发送、不唤起 QQ；输入长度超限时提示。
@@ -78,6 +80,24 @@ pnpm start --connect
 
 扫码只授权机器人。工作台网页没有访问密码，请限制可访问工作台的设备。通过反向代理访问时，需对 `POST /api/qr-login` 关闭响应缓冲，以便及时显示二维码。
 
+### Kuikly 界面开发
+
+仓库包含编译好的 `public/kuikly.js`。常规部署仍按上面的启动步骤操作，运行时无需 Java 或外部 CDN。
+
+- `kuikly/src/Main.kt` 初始化 H5 渲染器，将浏览器控件挂载到 Kuikly 视图中。
+- `Workbench.kt` 管理页面布局和会话行。宽度不超过 760 像素时切换为手机布局，不超过 1100 像素时详情占满页面。
+- `Inbox.kt` 和 `Rows.kt` 处理搜索、筛选、联系人、未读计数、头像和消息行。
+- `public/app.js` 继续处理 Web API、实时事件、浏览器历史、编辑器、Markdown、媒体和管理对话框。页面控件及样式位于 `public/index.html` 和 `public/styles.css`。
+
+修改 Kotlin 源码时，在 Web 项目根目录执行以下命令。构建已在 JDK 21 环境验证。
+
+```powershell
+pnpm --dir kuikly install --frozen-lockfile
+pnpm run build:ui
+```
+
+构建脚本调用 Kotlin/JS 2.1.21，首次从腾讯 Maven 仓库和 Maven Central 获取 KuiklyUI 2.33.1 及 Kotlin 依赖，校验 SHA-256 后缓存在 `kuikly/.cache/`。将源码和重新生成的 `public/kuikly.js` 一起提交。第三方许可证见 [kuikly-licenses.txt](public/kuikly-licenses.txt)。
+
 ### 开发和测试
 
 开发模式：
@@ -104,9 +124,15 @@ node --test tests/bot-lifecycle.test.ts
 清理成功前不会创建替代连接。收到退出信号后，服务停止接受新操作、关闭 SSE 并等待已开始的清理与消息任务；
 清理失败会记录错误并以非零状态退出。宿主不新增捕获全进程异常后继续运行的处理器。
 
-浏览器回归脚本为 `tests/message-reference.browser.mjs`，需要可用的 Playwright。
-可通过 `PLAYWRIGHT_MODULE` 指定其模块入口，运行 `node tests/message-reference.browser.mjs`；
-脚本使用隔离测试数据，不连接 QQ，桌面和手机截图保存在 `data/test-results/reference/`。
+浏览器回归测试需要 Playwright 和 Chromium 或 Windows 上的 Edge。可通过 `PLAYWRIGHT_MODULE` 指定 Playwright 模块入口。脚本使用隔离测试数据，不连接 QQ，截图保存在 `data/test-results/` 下。
+
+```powershell
+node tests/kuikly.browser.mjs
+# 安装了 Playwright WebKit 时，可另测 WebKit
+node tests/kuikly.browser.mjs --webkit
+node tests/member-management.browser.mjs
+node tests/message-reference.browser.mjs
+```
 
 SDK 引用解析测试在 SDK 源目录执行 `node --test scripts/reference.test.cjs`，先运行
 `pnpm run build`。修改 SDK 后，将构建完成的 `lib/` 同步到 Web 的本地依赖构建目录，

@@ -1,0 +1,10 @@
+{
+  "name": "qq-workbench-kuikly",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "devDependencies": {
+    "kotlin-compiler": "2.1.21",
+    "terser": "5.44.1"
+  }
+}

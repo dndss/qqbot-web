@@ -164,7 +164,7 @@ const server = createServer(async (request, response) => {
     const path = vendor ? fileURLToPath(import.meta.resolve('markdown-it/browser')) : resolve(publicDirectory, url.pathname === '/' ? 'index.html' : url.pathname.slice(1))
     if (!vendor) assert.ok(path.startsWith(`${publicDirectory}\\`) || path.startsWith(`${publicDirectory}/`))
     const body = await readFile(path)
-    response.writeHead(200, { 'Content-Type': path.endsWith('.html') ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript' })
+    response.writeHead(200, { 'Content-Type': path.endsWith('.html') ? 'text/html' : path.endsWith('.css') ? 'text/css' : path.endsWith('.svg') ? 'image/svg+xml' : 'text/javascript' })
     response.end(body)
   } catch (error) {
     response.writeHead(500)

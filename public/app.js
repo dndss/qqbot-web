@@ -1,6 +1,19 @@
 import { appendMarkdown } from './markdown.js?v=2'
 import { setupQrLogin } from './qr-login.js?v=1'
 
+const startup = document.getElementById('startup')
+const startupTimeout = setTimeout(() => {
+  startup.textContent = '界面加载超时，请检查网络并刷新页面。'
+}, 15000)
+const workbench = await window.qqWorkbenchReady
+if (!workbench) {
+  clearTimeout(startupTimeout)
+  startup.textContent = 'Kuikly 加载失败，请刷新页面重试。'
+  throw new Error('Kuikly H5 runtime unavailable')
+}
+clearTimeout(startupTimeout)
+startup.remove()
+const renderAvatar = workbench.avatar
 const state = {
   accounts: [],
   accountGeneration: 0,
@@ -22,8 +35,6 @@ const state = {
   followLatestMessage: true,
   pendingLatestCount: 0,
   status: { state: 'disconnected', error: '', selfId: null },
-  query: '',
-  conversationFilter: 'all',
   desktopDetailOpen: true,
   replyTarget: null,
   composerFormat: 'text',
@@ -40,6 +51,7 @@ const elements = Object.fromEntries(
   [...document.querySelectorAll('[id]')].map((element) => [element.id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()), element]),
 )
 
+const updateInbox = workbench.inbox(selectConversation, formatTime)
 const phoneLayout = window.matchMedia('(max-width: 760px)')
 const overlayDetails = window.matchMedia('(max-width: 1100px)')
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)')
@@ -211,27 +223,6 @@ function formatTime(timestamp) {
     return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
   }
   return date.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
-}
-
-function avatarText(title) {
-  return [...(title || 'Q')][0]?.toUpperCase() || 'Q'
-}
-
-function renderAvatar(element, title, avatarUrl) {
-  element.replaceChildren()
-  if (!avatarUrl) {
-    element.textContent = avatarText(title)
-    return
-  }
-  const image = document.createElement('img')
-  image.src = avatarUrl
-  image.alt = `${title || '用户'}头像`
-  image.referrerPolicy = 'no-referrer'
-  image.addEventListener('error', () => {
-    element.replaceChildren()
-    element.textContent = avatarText(title)
-  }, { once: true })
-  element.append(image)
 }
 
 function safeMediaUrl(value) {
@@ -747,6 +738,7 @@ function renderReplyPreview() {
 }
 
 const composerMenus = [
+  { button: elements.emojiButton, panel: elements.emojiMenu },
   { button: elements.attachmentMenuButton, panel: elements.attachmentMenu },
   { button: elements.sendOptionsButton, panel: elements.sendOptionsMenu },
 ]
@@ -851,6 +843,8 @@ function updateComposerMode() {
   elements.sendOptionsButton.classList.toggle('format-markdown', canPreview)
   elements.sendOptionsButton.title = canPreview ? '发送设置 · Markdown' : '发送设置'
   elements.attachmentMenuButton.classList.toggle('has-attachment', Boolean(state.pendingMediaType))
+  elements.emojiButton.disabled = !showTextInput
+  elements.quickImage.disabled = mentionLocked
   elements.attachmentMenuButton.disabled = mentionLocked
   if (mentionLocked && getOpenComposerMenu()?.panel === elements.attachmentMenu) closeComposerMenus()
   renderSendOptions(mentionLocked)
@@ -1142,6 +1136,14 @@ function renderStatus() {
   const [label, detail] = statusMap[state.status.state]
   elements.statusLabel.textContent = label
   elements.statusDetail.textContent = detail
+  elements.connectionInfo.title = detail
+  elements.profileButton.dataset.state = state.status.state
+  const online = state.status.state === 'connected'
+  elements.welcomeHint.textContent = online
+    ? '机器人已连接，选择左侧会话开始聊天。'
+    : '使用手机 QQ 扫码登录机器人，收发群聊和私聊消息。'
+  elements.emptyQrButton.classList.toggle('hidden', online)
+  elements.phoneQrButton.classList.toggle('hidden', online)
   elements.statusDot.className = `status-dot ${state.status.state}`
   elements.connectionButton.textContent = state.status.state === 'connected' ? '断开' : '连接'
   elements.connectionButton.disabled = state.status.state === 'connecting'
@@ -1155,7 +1157,7 @@ function renderAccounts() {
   if (state.accounts.length === 0) {
     const option = document.createElement('option')
     option.value = ''
-    option.textContent = '暂无 Bot，请添加'
+    option.textContent = 'QQ Bot'
     elements.accountSelect.append(option)
     elements.accountSelect.disabled = true
     return
@@ -1192,10 +1194,11 @@ function applyAccountSnapshot(snapshot) {
   state.expandedReferences.clear()
   state.pendingLatestCount = 0
   clearTimeout(focusReferencedMessage.timer)
-  setMobileDetailOpen(false)
-  if (history.state?.mobileDetailOpen) history.replaceState({ ...history.state, mobileDetailOpen: false }, '')
+  closeMobileChat()
+  if (history.state?.mobileDetailOpen || history.state?.mobileChatOpen) {
+    history.replaceState({ ...history.state, mobileDetailOpen: false, mobileChatOpen: false }, '')
+  }
   resetComposer(true)
-  closeContextMenu()
   renderAccounts()
   renderStatus()
   renderConversations()
@@ -1203,57 +1206,7 @@ function applyAccountSnapshot(snapshot) {
 }
 
 function renderConversations() {
-  const query = state.query.toLocaleLowerCase('zh-CN')
-  const filter = state.conversationFilter
-  const unreadCount = state.conversations.reduce((count, conversation) => count + conversation.unread, 0)
-  renderCount(elements.unreadFilterCount, unreadCount)
-  const filtered = state.conversations.filter((conversation) => {
-    const matchesFilter = filter === 'all' || filter === conversation.type || (filter === 'unread' && conversation.unread > 0)
-    return matchesFilter && `${conversation.title} ${conversation.subtitle} ${conversation.lastMessage}`.toLocaleLowerCase('zh-CN').includes(query)
-  })
-  elements.conversationList.replaceChildren()
-  if (filtered.length === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'list-empty'
-    empty.textContent = state.query || filter !== 'all' ? '没有匹配的会话' : '暂无会话\n收到消息后会自动出现'
-    elements.conversationList.append(empty)
-    return
-  }
-  for (const conversation of filtered) {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.className = 'conversation-item'
-    const isCurrent = conversation.id === state.selectedId
-    button.classList.toggle('active', isCurrent)
-    button.classList.toggle('has-unread', conversation.unread > 0)
-    if (isCurrent) button.setAttribute('aria-current', 'true')
-    button.addEventListener('click', () => selectConversation(conversation.id))
-
-    const avatar = document.createElement('span')
-    avatar.className = `conversation-avatar ${conversation.type}`
-    renderAvatar(avatar, conversation.title, conversation.avatarUrl)
-    const content = document.createElement('span')
-    content.className = 'conversation-content'
-    const top = document.createElement('span')
-    top.className = 'conversation-top'
-    const title = document.createElement('strong')
-    title.textContent = conversation.title
-    const time = document.createElement('time')
-    time.textContent = formatTime(conversation.updatedAt)
-    top.append(title, time)
-    const preview = document.createElement('span')
-    preview.className = 'conversation-preview'
-    preview.textContent = conversation.lastMessage
-    content.append(top, preview)
-    button.append(avatar, content)
-    if (conversation.unread > 0) {
-      const unread = document.createElement('span')
-      unread.className = 'unread-badge'
-      unread.textContent = conversation.unread > 99 ? '99+' : String(conversation.unread)
-      button.append(unread)
-    }
-    elements.conversationList.append(button)
-  }
+  updateInbox(state.conversations, state.selectedId)
 }
 
 function renderCount(element, count) {
@@ -1463,37 +1416,11 @@ function renderMessages(options = {}) {
       elements.messageList.append(divider)
       lastDate = dateLabel
     }
-    const row = document.createElement('div')
-    row.className = `message-row ${message.direction}`
-    if (message.id === state.highlightedMessageId) row.classList.add('message-highlighted')
-    row.dataset.messageId = message.id
-    const avatar = document.createElement('span')
-    avatar.className = 'message-avatar'
-    renderAvatar(avatar, message.direction === 'outgoing' ? 'Q' : message.senderName, message.direction === 'incoming' ? message.avatarUrl : undefined)
+    const { row, avatar, stack, moreButton, bubble } = workbench.message(
+      message, getMessageBadges(message), messageBadgeLabels, formatTime(message.timestamp),
+      message.id === state.highlightedMessageId,
+    )
     avatar.addEventListener('contextmenu', (event) => openAvatarMenu(event, message))
-    const stack = document.createElement('div')
-    stack.className = 'message-stack'
-    const meta = document.createElement('div')
-    meta.className = 'message-meta'
-    const sender = document.createElement('span')
-    sender.className = 'message-sender'
-    sender.textContent = message.senderName
-    meta.append(sender)
-    for (const badgeName of getMessageBadges(message)) {
-      const badge = document.createElement('span')
-      badge.className = `sender-badge ${badgeName}`
-      badge.textContent = messageBadgeLabels[badgeName]
-      meta.append(badge)
-    }
-    const time = document.createElement('time')
-    time.textContent = formatTime(message.timestamp)
-    meta.append(time)
-    const moreButton = document.createElement('button')
-    moreButton.type = 'button'
-    moreButton.className = 'message-more-button'
-    moreButton.setAttribute('aria-label', `操作 ${message.senderName} 的消息`)
-    moreButton.title = '消息操作'
-    moreButton.textContent = '…'
     let selectedTextBeforeMenu
     moreButton.addEventListener('pointerdown', () => {
       selectedTextBeforeMenu = selectedMessageText(row)
@@ -1504,12 +1431,8 @@ function renderMessages(options = {}) {
       selectedTextBeforeMenu = undefined
       openMessageMenu(event, message, moreButton, selectedText)
     })
-    meta.append(moreButton)
-    const bubble = document.createElement('div')
-    bubble.className = 'message-bubble'
     renderMessageContent(bubble, message)
     bubble.addEventListener('contextmenu', (event) => openMessageMenu(event, message))
-    stack.append(meta)
     const replyId = message.parts?.find((part) => part.type === 'reply' && part.messageId)?.messageId
     if ((message.refMsgIdx || replyId || message.quotedMessage || message.reference) && message.status !== 'recalled') {
       renderMessageReference(stack, message, referenceIndexes)
@@ -1523,7 +1446,6 @@ function renderMessages(options = {}) {
       status.textContent = uploadStatus
       stack.append(status)
     }
-    row.append(avatar, stack)
     elements.messageList.append(row)
   }
   pruneAudioPlayers()
@@ -1663,8 +1585,9 @@ function renderSelectedConversation() {
   }
 
   elements.chatTitle.textContent = conversation.title
-  elements.chatSubtitle.textContent = conversation.subtitle
-  elements.chatType.textContent = typeLabels[conversation.type]
+  elements.chatSubtitle.textContent = conversation.groupMemberCount != null
+    ? `${conversation.subtitle} · ${conversation.groupMemberCount} 人`
+    : conversation.subtitle
   elements.chatAvatar.className = `chat-header-avatar ${conversation.type}`
   renderAvatar(elements.chatAvatar, conversation.title, conversation.avatarUrl)
   elements.detailAvatar.className = `detail-avatar ${conversation.type}`
@@ -1783,6 +1706,7 @@ async function selectConversation(id) {
   renderMessages({ stickToBottom: true })
   if (phoneLayout.matches) {
     document.body.classList.add('mobile-chat-open')
+    syncDetailPanel()
     if (shouldOpenMobileHistory) history.pushState({ ...history.state, mobileChatOpen: true }, '')
   }
 }
@@ -1813,8 +1737,8 @@ async function loadOlderMessages() {
 }
 
 function closeMobileChat() {
-  setMobileDetailOpen(false)
   document.body.classList.remove('mobile-chat-open')
+  setMobileDetailOpen(false)
   closeContextMenu()
   closeComposerMenus()
 }
@@ -1827,7 +1751,7 @@ function setMobileDetailOpen(open) {
 function syncDetailPanel() {
   const desktopOpen = Boolean(state.selectedId) && !overlayDetails.matches && state.desktopDetailOpen
   const open = desktopOpen || (overlayDetails.matches && document.body.classList.contains('mobile-detail-open'))
-  elements.appShell.classList.toggle('detail-visible', desktopOpen)
+  workbench.layout(Boolean(state.selectedId) && document.body.classList.contains('mobile-chat-open'), open)
   elements.chatType.setAttribute('aria-expanded', String(open))
   elements.detailToggleButton.setAttribute('aria-expanded', String(open))
 }
@@ -1923,6 +1847,8 @@ async function openSettings(mode = 'edit', qr = false) {
 
 elements.settingsButton.addEventListener('click', () => openSettings('edit'))
 elements.emptySettingsButton.addEventListener('click', () => openSettings('edit'))
+elements.profileButton.addEventListener('click', () => openSettings('edit'))
+elements.phoneQrButton.addEventListener('click', () => openSettings('new', true))
 elements.emptyQrButton.addEventListener('click', () => openSettings('new', true))
 elements.addAccountButton.addEventListener('click', () => openSettings('new'))
 elements.closeSettings.addEventListener('click', () => elements.settingsDialog.close())
@@ -1986,6 +1912,9 @@ async function connect() {
   }
 }
 
+elements.connectionInfo.addEventListener('click', () => {
+  showToast(elements.statusDetail.textContent, state.status.state === 'error')
+})
 elements.connectionButton.addEventListener('click', async () => {
   try {
     if (state.status.state === 'connected') {
@@ -2161,22 +2090,6 @@ elements.refreshBotState.addEventListener('click', async () => {
   }
 })
 
-elements.searchInput.addEventListener('input', () => {
-  state.query = elements.searchInput.value
-  renderConversations()
-})
-
-elements.conversationFilters.addEventListener('click', (event) => {
-  const filter = event.target.closest('button[data-filter]')
-  if (!filter) return
-  state.conversationFilter = filter.dataset.filter
-  for (const button of elements.conversationFilters.querySelectorAll('button')) {
-    button.setAttribute('aria-pressed', String(button === filter))
-  }
-  elements.conversationList.scrollTop = 0
-  renderConversations()
-})
-
 elements.messageInput.addEventListener('keydown', (event) => {
   if (event.isComposing || event.key !== 'Enter') return
   const shouldSend = state.sendShortcut === 'enter'
@@ -2187,6 +2100,22 @@ elements.messageInput.addEventListener('keydown', (event) => {
     elements.composer.requestSubmit()
   }
 })
+
+elements.quickImage.addEventListener('click', () => beginMediaSelection('image', 'local'))
+for (const emoji of ['😀','😄','😂','🥹','🤣','😊','🥰','😍','😘','😇','😜','😎','🤔','🥳','😅','😭','😴','🤗','😳','😏','🙌','👏','👍','🤝','🙏','💪','👌','✌️','👋','🌹','❤️','💙','🎉','🔥','✨','🍵']) {
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.textContent = emoji
+  button.addEventListener('click', () => {
+    const input = elements.messageInput
+    if (input.value.length - (input.selectionEnd - input.selectionStart) + emoji.length > input.maxLength) return
+    input.setRangeText(emoji, input.selectionStart, input.selectionEnd, 'end')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    closeComposerMenus()
+    input.focus()
+  })
+  elements.emojiMenu.append(button)
+}
 
 for (const button of document.querySelectorAll('[data-media-action]')) {
   button.addEventListener('click', () => {
@@ -2324,7 +2253,18 @@ document.addEventListener('keydown', (event) => {
     closeContextMenu()
   }
 })
+// Some mobile keyboards shrink only the visual viewport. The Kuikly host
+// observes its container, so resizing it also reflows the whole chat pane.
+function fitMobileViewport() {
+  const viewport = window.visualViewport
+  const inset = phoneLayout.matches && viewport?.scale === 1 && viewport.height < window.innerHeight - 1
+  elements.appShell.style.height = inset ? `${Math.round(viewport.height)}px` : ''
+  elements.appShell.style.top = inset ? `${Math.round(viewport.offsetTop)}px` : ''
+}
+window.visualViewport?.addEventListener('resize', fitMobileViewport)
+window.visualViewport?.addEventListener('scroll', fitMobileViewport)
 window.addEventListener('resize', () => {
+  fitMobileViewport()
   closeContextMenu()
   document.body.classList.toggle('mobile-chat-open', Boolean(phoneLayout.matches && state.selectedId && history.state?.mobileChatOpen))
   if (!overlayDetails.matches) {

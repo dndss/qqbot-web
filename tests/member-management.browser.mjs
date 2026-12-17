@@ -79,7 +79,7 @@ const server = createServer(async (request, response) => {
     }
     const path = url.pathname === '/vendor/markdown-it.js' ? fileURLToPath(import.meta.resolve('markdown-it/browser'))
       : fileURLToPath(new URL(`../public/${url.pathname === '/' ? 'index.html' : url.pathname.slice(1)}`, import.meta.url))
-    response.writeHead(200, { 'Content-Type': path.endsWith('.html') ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript' })
+    response.writeHead(200, { 'Content-Type': path.endsWith('.html') ? 'text/html' : path.endsWith('.css') ? 'text/css' : path.endsWith('.svg') ? 'image/svg+xml' : 'text/javascript' })
     response.end(await readFile(path))
   } catch (error) { context.sendJson(response, 400, { error: error.message }) }
 })

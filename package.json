@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/server.ts",
     "dev": "node --watch src/server.ts",
+    "build:ui": "pnpm --dir kuikly run build",
     "check": "node --check src/server.ts",
     "test": "node --test tests/*.test.ts"
   },
