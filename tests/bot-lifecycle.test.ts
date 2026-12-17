@@ -8,8 +8,8 @@ import { runInNewContext } from 'node:vm'
 // Execute the real server functions without its data initialization or HTTP listener.
 const source = await readFile(new URL('../src/server.ts', import.meta.url), 'utf8')
 const lifecycleSource = source.slice(source.indexOf('async function connectBot()'), source.indexOf('interface SendMessageInput'))
-const shutdownSource = source.slice(source.indexOf('function shutdown()'))
-const compiled = stripTypeScriptTypes(`${lifecycleSource}\n${shutdownSource}`)
+const serverLifecycle = source.slice(source.indexOf('server.listen(port, host,'))
+const compiled = stripTypeScriptTypes(`${lifecycleSource}\n${serverLifecycle}`)
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -18,11 +18,16 @@ function deferred<T = void>() {
   return { promise, resolve, reject }
 }
 
-function fixture() {
+function fixture(args: string[] = []) {
   const instances: FakeBot[] = []
   const errors: unknown[][] = []
+  const logs: string[] = []
   const exits: number[] = []
-  const process = Object.assign(new EventEmitter(), { exit: (code: number) => exits.push(code) })
+  const process = Object.assign(new EventEmitter(), {
+    argv: ['node', 'src/server.ts', ...args],
+    exit: (code: number) => exits.push(code),
+  })
+  let onListening!: () => Promise<void>
   class FakeBot extends EventEmitter {
     stopCalls = 0
     constructor(..._arguments: unknown[]) {
@@ -36,7 +41,7 @@ function fixture() {
     Bot: FakeBot,
     ReceiverMode: { WEBSOCKET: 'websocket' },
     store: {
-      getActiveAccount: () => ({ id: 'account-fixture' }),
+      getActiveAccount: (): { id: string } | null => ({ id: 'account-fixture' }),
       getConfig: async () => ({ appid: 'test-app', secret: 'test-only' }),
     },
     bot: null as FakeBot | null,
@@ -54,13 +59,23 @@ function fixture() {
     groupBotStateRequests: new Map(),
     forwardCacheRequests: new Map(),
     sseClients: new Set<{ end(): void }>(),
-    server: { close: (callback: (error?: Error) => void) => callback() },
+    host: '127.0.0.1',
+    port: 3210,
+    server: {
+      listen: (_port: number, _host: string, callback: () => Promise<void>) => { onListening = callback },
+      close: (callback: (error?: Error) => void) => callback(),
+    },
     state: 'disconnected',
+    get connectionState() { return this.state },
     stateError: '',
     setConnectionState: (state: string, error = '') => { context.state = state; context.stateError = error },
     handleIncoming: async (_event: unknown, _account: string): Promise<void> => {},
     errorMessage: (error: unknown) => String((error as Error)?.message ?? error),
-    console: { error: (...values: unknown[]) => errors.push(values) },
+    console: {
+      log: (message: string) => logs.push(message),
+      warn: (message: string) => logs.push(message),
+      error: (...values: unknown[]) => errors.push(values),
+    },
     process,
   }
   const api = runInNewContext(`${compiled}\n({ connectBot, disconnectBot, shutdown })`, context) as {
@@ -68,8 +83,60 @@ function fixture() {
     disconnectBot(): Promise<number>
     shutdown(): Promise<void>
   }
-  return { context, api, instances, errors, exits, process, FakeBot }
+  return { context, api, instances, errors, exits, process, FakeBot, logs, onListening }
 }
+
+test('startup connects the selected bot only with --connect and after the HTTP listener is ready', async () => {
+  const manual = fixture()
+  await manual.onListening()
+  assert.equal(manual.context.state, 'disconnected')
+  assert.equal(manual.instances.length, 0)
+
+  const auto = fixture(['--connect'])
+  assert.equal(auto.instances.length, 0)
+  await auto.onListening()
+  assert.equal(auto.instances.length, 1)
+  assert.equal(auto.context.botAccountId, 'account-fixture')
+  assert.equal(auto.context.botAppid, 'test-app')
+  assert.equal(auto.context.state, 'connected')
+  await auto.api.disconnectBot()
+  assert.equal(auto.context.state, 'disconnected')
+  assert.equal(auto.instances[0].stopCalls, 1)
+})
+
+test('startup without an account stays available for login and a failed connection can be retried', async () => {
+  const empty = fixture(['--connect'])
+  empty.context.store.getActiveAccount = () => null
+  await empty.onListening()
+  assert.equal(empty.instances.length, 0)
+  assert.equal(empty.context.state, 'disconnected')
+  assert.match(empty.logs.join(' '), /扫码登录/)
+
+  const failed = fixture(['--connect'])
+  failed.FakeBot.prototype.start = async () => { throw new Error('connection failed with test-only') }
+  await failed.onListening()
+  assert.equal(failed.context.state, 'error')
+  assert.equal(failed.instances[0].stopCalls, 1)
+  assert.deepEqual(failed.exits, [])
+  assert.match(failed.logs.join(' '), /自动连接失败/)
+  assert.doesNotMatch(JSON.stringify([failed.logs, failed.errors]), /test-only/)
+  failed.FakeBot.prototype.start = async () => {}
+  await failed.api.connectBot()
+  assert.equal(failed.context.state, 'connected')
+})
+
+test('manual disconnect cancels startup connection without reporting a failure', async () => {
+  const auto = fixture(['--connect'])
+  const config = deferred<{ appid: string; secret: string }>()
+  auto.context.store.getConfig = () => config.promise
+  const starting = auto.onListening()
+  await auto.api.disconnectBot()
+  config.resolve({ appid: 'test-app', secret: 'test-only' })
+  await starting
+  assert.equal(auto.instances.length, 0)
+  assert.equal(auto.context.state, 'disconnected')
+  assert.doesNotMatch(auto.logs.join(' '), /自动连接失败|已自动连接/)
+})
 
 test('both message listeners contain synchronous throws and rejected promises without changing connection state', async () => {
   const { context, api, instances, errors } = fixture()

@@ -1373,8 +1373,22 @@ const server = createServer(async (request, response) => {
   }
 })
 
-server.listen(port, host, () => {
+server.listen(port, host, async () => {
   console.log(`QQ 官方机器人 Web 工作台已启动：http://${host}:${port}`)
+  if (shuttingDown || !process.argv.slice(2).includes('--connect')) return
+  if (!store.getActiveAccount()) {
+    console.warn('[Bot] 未选择机器人，已跳过自动连接。请在工作台扫码登录或配置账号。')
+    return
+  }
+  try {
+    await connectBot()
+    console.log('[Bot] 已自动连接当前机器人。')
+  } catch {
+    // connectBot 已更新工作台状态。手动断开或切换账号时，忽略已取消的启动请求。
+    if (!shuttingDown && connectionState === 'error') {
+      console.warn('[Bot] 自动连接失败，请在工作台查看原因并点击「连接」重试。')
+    }
+  }
 })
 
 function shutdown(): Promise<void> {
