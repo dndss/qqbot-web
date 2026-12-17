@@ -4,6 +4,8 @@ import { createReadStream } from 'node:fs'
 import { access, mkdir, open, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
+import { forwardAttachments } from './forward-message.ts'
+import type { StoredMessage } from './types.ts'
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const MAX_LOCAL_IMAGE_BYTES = 200 * 1024 * 1024
@@ -157,6 +159,40 @@ export class MediaCache {
   mediaPath(accountId: string, filename: string): string | undefined {
     if (!validAccountId(accountId) || !/^[a-f0-9]{64}\.(?:jpg|png|gif|webp)$/.test(filename)) return undefined
     return join(this.dataDirectory, 'bots', accountId, 'media', filename)
+  }
+
+  // 缓存达到容量上限后可能已被清理。仅检查当前页的本地资源，不改动消息快照。
+  async missingMessageImages(accountId: string, messages: StoredMessage[], publicDirectory: string): Promise<string[]> {
+    const paths = new Map<string, string | undefined>()
+    const prefix = '/media/' + encodeURIComponent(accountId) + '/'
+    const addImage = (url?: string) => {
+      if (typeof url !== 'string' || !url) return
+      paths.set(url, url.startsWith(prefix) ? this.mediaPath(accountId, url.slice(prefix.length)) : undefined)
+    }
+    for (const message of messages) {
+      if (message.status === 'recalled') continue
+      for (const part of message.parts ?? []) {
+        if (part.type === 'image') addImage(part.localUrl)
+        if (part.type === 'forward') {
+          for (const attachment of forwardAttachments(part.nodes)) {
+            if (attachment.kind === 'image') addImage(attachment.localUrl)
+          }
+        }
+        if (part.type === 'face' && /^\d+$/.test(part.id)) {
+          const url = '/qface/apng/' + part.id + '.png'
+          paths.set(url, join(publicDirectory, url))
+        }
+      }
+    }
+    const missing: string[] = []
+    const entries = [...paths]
+    for (let i = 0; i < entries.length; i += 32) {
+      await Promise.all(entries.slice(i, i + 32).map(async ([url, path]) => {
+        const details = path && await stat(path).catch(() => undefined)
+        if (!details || !details.isFile() || !details.size) missing.push(url)
+      }))
+    }
+    return missing
   }
 
   contentType(filename: string): string | undefined {

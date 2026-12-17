@@ -252,6 +252,8 @@ async function prepareConversationMessages(
     await store.updateMessages(conversationId, upgrades, accountId)
     page = await store.listMessagesPage(conversationId, limit, before, through, accountId)
   }
+  const missingImages = await mediaCache.missingMessageImages(accountId, page.messages, publicDirectory)
+  if (missingImages.length) page.missingImages = missingImages
   if (store.getActiveAccount()?.id !== accountId) throw new Error('Bot 账号已切换，请重新操作')
   scheduleForwardImageCache(conversationId, accountId, !before && !through && limit === 200 ? page.messages : undefined)
   return page
@@ -1307,6 +1309,7 @@ const mimeTypes: Record<string, string> = {
 }
 
 async function serveStatic(response: ServerResponse, pathname: string): Promise<void> {
+  if (pathname === '/favicon.ico') pathname = '/favicon.svg'
   const requested = pathname === '/' ? 'index.html' : pathname.slice(1)
   const safePath = normalize(requested).replace(/^(\.\.[/\\])+/, '')
   const path = pathname === '/vendor/markdown-it.js'

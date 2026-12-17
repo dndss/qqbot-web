@@ -10,6 +10,7 @@ const state = {
   conversations: [],
   selectedId: null,
   messages: [],
+  missingImages: new Set(),
   messagesHasMore: false,
   messagesCursor: null,
   loadingOlderMessages: false,
@@ -253,7 +254,7 @@ function mediaFallback(label) {
 function renderForwardAttachment(container, attachment, downloadContext) {
   const item = document.createElement('div')
   item.className = 'forward-attachment'
-  if (attachment.kind === 'image' && attachment.url) {
+  if (attachment.kind === 'image') {
     renderMessagePart(item, {
       type: 'image',
       url: attachment.url,
@@ -423,11 +424,12 @@ function renderMessagePart(container, part, downloadContext) {
       appendMarkdown(container, String(part.text || ''), { onCommand: insertMarkdownCommand })
       break
     case 'image': {
-      const localUrl = safeMediaUrl(part.localUrl)
-      const remoteUrl = safeMediaUrl(part.url)
+      const cacheMissing = state.missingImages.has(part.localUrl)
+      const localUrl = cacheMissing ? null : safeMediaUrl(part.localUrl)
+      const remoteUrl = state.missingImages.has(part.url) ? null : safeMediaUrl(part.url)
       const initialUrl = localUrl || remoteUrl
       if (!initialUrl) {
-        container.append(mediaFallback('[图片地址无效]'))
+        container.append(mediaFallback(cacheMissing ? '[本地图片已失效]' : '[图片地址无效]'))
         break
       }
       const link = document.createElement('a')
@@ -445,6 +447,7 @@ function renderMessagePart(container, part, downloadContext) {
       image.referrerPolicy = 'no-referrer'
       let triedRemote = !localUrl || localUrl === remoteUrl
       image.addEventListener('error', () => {
+        if (image.isConnected && localUrl && image.src === localUrl) state.missingImages.add(part.localUrl)
         if (!triedRemote && remoteUrl) {
           triedRemote = true
           image.src = remoteUrl
@@ -466,18 +469,22 @@ function renderMessagePart(container, part, downloadContext) {
         label.textContent = fallbackText
         return label
       }
-      if (!/^\d+$/.test(id)) {
+      const faceUrl = '/qface/apng/' + id + '.png'
+      if (!/^\d+$/.test(id) || state.missingImages.has(faceUrl)) {
         container.append(fallback())
         break
       }
       const face = document.createElement('img')
       face.className = 'message-face'
-      face.src = `/qface/apng/${id}.png`
+      face.src = faceUrl
       face.alt = fallbackText
       face.title = fallbackText
       face.loading = 'lazy'
       face.decoding = 'async'
-      face.addEventListener('error', () => face.replaceWith(fallback()))
+      face.addEventListener('error', () => {
+        if (face.isConnected) state.missingImages.add(faceUrl)
+        face.replaceWith(fallback())
+      })
       container.append(face)
       break
     }
@@ -1174,6 +1181,7 @@ function applyAccountSnapshot(snapshot) {
   state.status = snapshot.status || state.status
   state.selectedId = null
   state.messages = []
+  state.missingImages.clear()
   state.messagesHasMore = false
   state.messagesCursor = null
   state.loadingOlderMessages = false
@@ -1417,8 +1425,7 @@ async function locateReferencedMessage(message, preview) {
     state.messageLoadToken += 1
     const existingIds = new Set(state.messages.map((item) => item.id))
     state.messages = [...page.messages.filter((item) => !existingIds.has(item.id)), ...state.messages]
-    state.messagesHasMore = page.hasMore
-    state.messagesCursor = page.nextCursor
+    applyMessagePageInfo(page)
     state.loadingOlderMessages = false
     state.highlightedMessageId = page.messageId
     renderMessages({ stickToBottom: false, scrollToMessageId: page.messageId })
@@ -1717,6 +1724,12 @@ async function loadConversations() {
   renderSelectedConversation()
 }
 
+function applyMessagePageInfo(page) {
+  state.messagesHasMore = page.hasMore
+  state.messagesCursor = page.nextCursor
+  for (const url of page.missingImages ?? []) state.missingImages.add(url)
+}
+
 async function selectConversation(id) {
   closeForward()
   closeMessageData()
@@ -1730,6 +1743,7 @@ async function selectConversation(id) {
   closeContextMenu()
   state.selectedId = id
   state.messages = []
+  state.missingImages.clear()
   state.messagesHasMore = false
   state.messagesCursor = null
   state.loadingOlderMessages = false
@@ -1739,15 +1753,31 @@ async function selectConversation(id) {
   state.expandedReferences.clear()
   state.pendingLatestCount = 0
   clearTimeout(focusReferencedMessage.timer)
-  const page = await api(`/api/conversations/${encodeURIComponent(id)}/messages?limit=200`)
-  if (state.selectedId !== id || state.messageLoadToken !== loadToken) return
+  const isCurrent = () => state.selectedId === id && state.messageLoadToken === loadToken
+  let page
+  try {
+    page = await api(`/api/conversations/${encodeURIComponent(id)}/messages?limit=200`)
+  } catch (error) {
+    if (!isCurrent()) return
+    state.selectedId = null
+    closeMobileChat()
+    renderConversations()
+    renderSelectedConversation()
+    showToast('加载聊天记录失败，请重新选择会话重试。' + error.message, true)
+    return
+  }
+  if (!isCurrent()) return
   state.messages = mergeUploadMessages(id, page.messages)
-  state.messagesHasMore = page.hasMore
-  state.messagesCursor = page.nextCursor
-  await api(`/api/conversations/${encodeURIComponent(id)}/read`, { method: 'POST' })
-  if (state.selectedId !== id || state.messageLoadToken !== loadToken) return
-  const conversation = state.conversations.find((item) => item.id === id)
-  if (conversation) conversation.unread = 0
+  applyMessagePageInfo(page)
+  try {
+    await api(`/api/conversations/${encodeURIComponent(id)}/read`, { method: 'POST' })
+    if (!isCurrent()) return
+    const conversation = state.conversations.find((item) => item.id === id)
+    if (conversation) conversation.unread = 0
+  } catch (error) {
+    if (!isCurrent()) return
+    showToast('标记已读失败。' + error.message, true)
+  }
   renderConversations()
   renderSelectedConversation()
   renderMessages({ stickToBottom: true })
@@ -1770,8 +1800,7 @@ async function loadOlderMessages() {
     const previousScrollHeight = elements.messageList.scrollHeight
     const existingIds = new Set(state.messages.map((message) => message.id))
     state.messages = [...page.messages.filter((message) => !existingIds.has(message.id)), ...state.messages]
-    state.messagesHasMore = page.hasMore
-    state.messagesCursor = page.nextCursor
+    applyMessagePageInfo(page)
     state.loadingOlderMessages = false
     renderMessages({ previousScrollTop, previousScrollHeight, preservePrepend: true, stickToBottom: false })
   } catch (error) {

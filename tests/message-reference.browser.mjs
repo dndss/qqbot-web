@@ -7,6 +7,7 @@ import { Readable } from 'node:stream'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createReferenceFixture } from './reference-fixture.ts'
+import { MediaCache } from '../src/media-cache.ts'
 import { handleMediaDownload } from '../src/media-download.ts'
 import { amrBytes, audioName, officialAudioPart, wavBytes } from './audio-fixture.ts'
 import { officialMenuParts } from './markdown-fixture.ts'
@@ -16,6 +17,7 @@ const playwright = await import(process.env.PLAYWRIGHT_MODULE
   : 'playwright')
 const { chromium } = playwright.default ?? playwright
 const fixture = await createReferenceFixture()
+const mediaCache = new MediaCache(fixture.directory)
 await fixture.store.updateMessage(fixture.conversation.id, 'message-420', {
   parts: [{ type: 'forward', title: '转发的聊天记录', nodes: [
     { index: 1, senderName: '小雨', content: '周末的徒步路线整理好了，\n大家看看时间合不合适。' },
@@ -152,9 +154,11 @@ const server = createServer(async (request, response) => {
     }
     const messages = url.pathname.match(/^\/api\/conversations\/([^/]+)\/messages$/)
     if (messages && request.method === 'POST') { messageSendRequests++; return json(409, { error: 'Test does not send messages' }) }
-    if (messages) return json(200, await fixture.store.listMessagesPage(
-      decodeURIComponent(messages[1]), 200, url.searchParams.get('before') || undefined,
-    ))
+    if (messages) {
+      const result = await fixture.store.listMessagesPage(decodeURIComponent(messages[1]), 200, url.searchParams.get('before') || undefined)
+      result.missingImages = await mediaCache.missingMessageImages(fixture.store.getActiveAccount().id, result.messages, publicDirectory)
+      return json(200, result)
+    }
     if (url.pathname.endsWith('/read')) return json(200, { ok: true })
     const vendor = url.pathname === '/vendor/markdown-it.js'
     const path = vendor ? fileURLToPath(import.meta.resolve('markdown-it/browser')) : resolve(publicDirectory, url.pathname === '/' ? 'index.html' : url.pathname.slice(1))
@@ -887,6 +891,39 @@ try {
   await page.waitForTimeout(650)
   assert.equal(await page.locator('.message-row').count(), 2)
   assert.equal(await page.locator('.message-highlighted').count(), 0)
+
+  const otherButton = page.getByRole('button', { name: 'Other conversation', exact: false })
+  await page.route('**/api/conversations/*/messages?limit=200', (route) => route.fulfill({
+    status: 400, json: { error: 'test history error' },
+  }), { times: 1 })
+  await otherButton.click()
+  await page.locator('#toast.error').filter({ hasText: '加载聊天记录失败' }).waitFor()
+  assert.equal(await page.locator('#chat-view').isVisible(), false)
+
+  const missing = '/media/' + primaryAccountId + '/' + 'a'.repeat(64) + '.jpg'
+  const unexpectedRequests = []
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname
+    if (path === missing || path === '/qface/apng/489.png') unexpectedRequests.push(path)
+  })
+  await fixture.store.updateMessage(fixture.otherConversation.id, 'foreign-original', { parts: [
+    { type: 'image', localUrl: missing, url: '/test-markdown-image.svg' },
+    { type: 'image', localUrl: missing },
+    { type: 'face', id: '489', text: '[缺失表情]' },
+  ] })
+  await page.route('**/api/conversations/*/read', (route) => route.fulfill({
+    status: 400, json: { error: 'test read error' },
+  }), { times: 1 })
+  await otherButton.click()
+  await page.locator('#toast.error').filter({ hasText: '标记已读失败' }).waitFor()
+  const recovered = row('foreign-original')
+  await recovered.waitFor()
+  assert.equal(await recovered.locator('.message-face-fallback').textContent(), '[缺失表情]')
+  assert.equal(await recovered.locator('.message-media-fallback').textContent(), '[本地图片已失效]')
+  const recoveredImage = recovered.locator('.message-image')
+  await recoveredImage.evaluate((image) => image.decode())
+  assert.equal(await recoveredImage.getAttribute('src'), url + '/test-markdown-image.svg')
+  assert.deepEqual(unexpectedRequests, [])
   assert.deepEqual(errors, [])
   console.log('Browser checks passed: Markdown, media, forwarded chat cards and dialogs, audio playback and downloads, desktop/mobile/touch, references and copying.')
   console.log(`Screenshots: ${outputDirectory}`)

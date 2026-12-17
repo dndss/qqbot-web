@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { createWriteStream } from 'node:fs'
+import { isUtf8 } from 'node:buffer'
+import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type {
@@ -18,6 +18,7 @@ import type {
 
 const EMPTY_REGISTRY: AccountRegistry = { selectedAccountId: null, accounts: [] }
 const RECENT_INCOMING_LIMIT = 99
+const MAX_HISTORY_WARNINGS = 100
 const REFERENCE_DEPTH = 16
 type MessageLocation = { path: string; message: StoredMessage }
 type MessagePartition = { path: string; conversationId: string }
@@ -34,6 +35,48 @@ const MESSAGE_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
 
 function compareMessages(left: StoredMessage, right: StoredMessage): number {
   return left.timestamp - right.timestamp || left.id.localeCompare(right.id)
+}
+
+// 保留原始字节和行尾，更新同一天的其他消息时也能原样写回损坏的行。
+async function* historyLines(path: string): AsyncGenerator<Buffer> {
+  const pending: Buffer[] = []
+  for await (const chunk of createReadStream(path)) {
+    let start = 0
+    let end: number
+    while ((end = chunk.indexOf(10, start)) !== -1) {
+      const line = chunk.subarray(start, end + 1)
+      if (pending.length) {
+        pending.push(line)
+        yield Buffer.concat(pending)
+        pending.length = 0
+      } else {
+        yield line
+      }
+      start = end + 1
+    }
+    if (start < chunk.length) pending.push(chunk.subarray(start))
+  }
+  if (pending.length) yield Buffer.concat(pending)
+}
+
+function parseHistoryLine(raw: Buffer): StoredMessage | undefined {
+  if (!isUtf8(raw)) return
+  const line = raw.toString('utf8').trim()
+  if (!line) return
+  let message: StoredMessage
+  try {
+    message = JSON.parse(line)
+  } catch {
+    return
+  }
+  if (!message || typeof message.id !== 'string' || !message.id) return
+  if (typeof message.conversationId !== 'string' || !Number.isFinite(message.timestamp)) return
+  if (typeof message.content !== 'string') return
+  if (message.parts != null) {
+    if (!Array.isArray(message.parts)) return
+    if (message.parts.some((part) => !part || typeof part.type !== 'string')) return
+  }
+  return message
 }
 
 function referenceKey(message: StoredMessage): { index: string; allowId: boolean } | undefined {
@@ -76,6 +119,7 @@ export class JsonStore {
   readonly legacyConfigPath: string
   #registry: AccountRegistry = structuredClone(EMPTY_REGISTRY)
   #recentIncoming = new Set<string>()
+  #historyWarnings = new Set<string>()
   #diskQueue: Promise<void> = Promise.resolve()
 
   constructor(dataDirectory: string) {
@@ -472,31 +516,26 @@ export class JsonStore {
     return parts.year + '-' + parts.month + '-' + parts.day
   }
 
-  async *#readMessageFile(path: string, conversationId?: string): AsyncGenerator<StoredMessage> {
-    const handle = await open(path, 'r')
-    const input = handle.createReadStream({ encoding: 'utf8' })
-    const lines = createInterface({ input, crlfDelay: Infinity })
+  async *#readMessageFile(path: string, conversationId: string): AsyncGenerator<StoredMessage> {
     let lineNumber = 0
-    try {
-      for await (const line of lines) {
-        lineNumber += 1
-        if (!line.trim()) continue
-        let message: StoredMessage
-        try {
-          message = JSON.parse(line) as StoredMessage
-        } catch (error) {
-          throw new Error('聊天记录解析失败：' + path + ':' + lineNumber, { cause: error })
+    for await (const raw of historyLines(path)) {
+      lineNumber += 1
+      const message = parseHistoryLine(raw)
+      if (!message) {
+        if (!raw.toString('utf8').trim()) continue
+        const location = path + ':' + lineNumber
+        if (!this.#historyWarnings.has(location) && this.#historyWarnings.size < MAX_HISTORY_WARNINGS) {
+          this.#historyWarnings.add(location)
+          console.warn('[History] 已跳过异常聊天记录，原始数据保留在 ' + location)
+          if (this.#historyWarnings.size === MAX_HISTORY_WARNINGS) console.warn('[History] 异常记录过多，停止逐行提示')
         }
-        if (conversationId && message.conversationId !== conversationId) continue
-        if (message.direction === 'incoming' && !message.senderOpenid && message.senderId !== 'unknown') {
-          message.senderOpenid = message.senderId
-        }
-        yield message
+        continue
       }
-    } finally {
-      lines.close()
-      input.destroy()
-      await handle.close()
+      if (message.conversationId !== conversationId) continue
+      if (message.direction === 'incoming' && !message.senderOpenid && message.senderId !== 'unknown') {
+        message.senderOpenid = message.senderId
+      }
+      yield message
     }
   }
 
@@ -618,10 +657,13 @@ export class JsonStore {
     }
   }
 
-  async *#updatedLines(path: string, replacements: Map<string, StoredMessage>): AsyncGenerator<string> {
-    for await (const message of this.#readMessageFile(path)) {
-      const replacement = replacements.get(message.id)
-      yield JSON.stringify(replacement?.conversationId === message.conversationId ? replacement : message) + '\n'
+  async *#updatedLines(path: string, replacements: Map<string, StoredMessage>): AsyncGenerator<Buffer | string> {
+    for await (const raw of historyLines(path)) {
+      const message = parseHistoryLine(raw)
+      const replacement = message && replacements.get(message.id)
+      yield replacement && replacement.conversationId === message?.conversationId
+        ? JSON.stringify(replacement) + '\n'
+        : raw
     }
   }
 

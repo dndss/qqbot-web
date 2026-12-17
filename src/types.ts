@@ -135,6 +135,7 @@ export interface MessagePage {
   messages: StoredMessage[]
   hasMore: boolean
   nextCursor: string | null
+  missingImages?: string[]
 }
 
 export interface IncomingMessageLike {

@@ -178,7 +178,7 @@ export function parseForwardText(content: string): ForwardMessagePart | undefine
   return nodes?.length ? { type: 'forward', title, nodes } : undefined
 }
 
-function forwardAttachments(nodes: ForwardNodePart[]): ForwardAttachmentPart[] {
+export function forwardAttachments(nodes: ForwardNodePart[]): ForwardAttachmentPart[] {
   return nodes.flatMap((node) => [
     ...(node.attachments ?? []),
     ...forwardAttachments(node.children ?? []),
