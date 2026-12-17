@@ -16,6 +16,17 @@ const playwright = await import(process.env.PLAYWRIGHT_MODULE
   : 'playwright')
 const { chromium } = playwright.default ?? playwright
 const fixture = await createReferenceFixture()
+await fixture.store.updateMessage(fixture.conversation.id, 'message-420', {
+  parts: [{ type: 'forward', title: '转发的聊天记录', nodes: [
+    { index: 1, senderName: '小雨', content: '周末的徒步路线整理好了，\n大家看看时间合不合适。' },
+    { index: 2, senderName: '阿南', content: '路线图在这里：\nhttps://example.com/maps/weekend/walk?route=mountain&start=morning' },
+    { index: 3, senderName: '小雨', content: '周六早上九点在地铁站集合，记得带水和防晒帽。' },
+    { index: 4, senderName: '林舟', content: '收到！我带相机。' },
+    { index: 5, senderName: '阿南', content: '上次拍的照片', attachments: [
+      { index: 0, kind: 'image', rawType: '图片', url: '/test-markdown-image.svg' },
+    ] },
+  ] }],
+})
 const markdownSource = '# Markdown 消息\n\n**粗体**、*斜体*、~~删除线~~，还有 `代码`。\n下一行\n\n- 列表一\n- 列表二\n\n> 引用内容\n\n| 名称 | 状态 |\n| --- | --- |\n| 渲染 | 完成 |\n\n[示例链接](https://example.com) <qqbot-at-user id="test-user" />\n\n![#1200 #800](/test-markdown-image.svg)\n\n![失效图片](/test-markdown-missing.png)\n\n<img src=x onerror="window.markdownUnsafe=true">'
 const outgoingMarkdown = '# 机器人回复\n\n**渲染成功**\n\n> 支持引用和链接\n\n```js\nconst example = "' + '长代码'.repeat(100) + '"\n```\n\n![#120 #80](/test-markdown-image.svg)'
 await fixture.store.updateMessage(fixture.conversation.id, 'message-429', { direction: 'incoming', content: markdownSource, parts: [{ type: 'markdown', text: markdownSource }] })
@@ -68,7 +79,7 @@ const publicDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '../pub
 const outputDirectory = process.env.TEST_OUTPUT_DIR || resolve(publicDirectory, '../data/test-results/reference')
 await mkdir(outputDirectory, { recursive: true })
 const primaryAccountId = fixture.store.getActiveAccount().id
-const otherAccount = await fixture.store.saveAccount({ appid: 'other-test', secret: 'test-only', name: 'Other Bot', sandbox: true })
+const otherAccount = await fixture.store.saveAccount({ appid: 'other-test', secret: 'test-only', name: 'Other Bot' })
 await fixture.store.selectAccount(primaryAccountId)
 let referenceRequests = 0
 let delayReference = false
@@ -484,6 +495,44 @@ try {
   assert.equal(await row('message-434').locator('.message-quote-details img').count(), 0)
   assert.equal(await row('message-434').locator('.message-quote-content').textContent(), '<img src=x onerror="unsafe()">')
 
+  const forwardDialog = page.locator('#forward-dialog')
+  const openForward = async (id) => {
+    await row(id).locator('.forward-card').click()
+    await forwardDialog.waitFor()
+  }
+  const verifyForward = async () => {
+    const mobile = page.viewportSize().width <= 540
+    if (!mobile) await page.emulateMedia({ colorScheme: 'dark' })
+    const card = row('message-420').locator('.forward-card')
+    assert.equal(await card.locator('.forward-preview').count(), 4)
+    assert.equal(await card.locator('.forward-count').textContent(), '查看5条转发消息')
+    assert.equal(await row('message-420').locator('img, .forward-node').count(), 0)
+    await card.scrollIntoViewIfNeeded()
+    await card.screenshot({ path: join(outputDirectory, `forward-card-${page.viewportSize().width}.png`) })
+    await openForward('message-420')
+    assert.equal(await forwardDialog.locator('.forward-node').count(), 5)
+    assert.equal(await forwardDialog.locator('.forward-content a').getAttribute('href'), 'https://example.com/maps/weekend/walk?route=mountain&start=morning')
+    assert.equal(await forwardDialog.locator('#forward-list').evaluate((element) => element.scrollWidth > element.clientWidth), false)
+    await forwardDialog.screenshot({ path: join(outputDirectory, `forward-dialog-${page.viewportSize().width}.png`) })
+    if (!mobile) {
+      await page.locator('#expand-forward').click()
+      assert.ok((await forwardDialog.boundingBox()).width > 480)
+      await page.locator('#expand-forward').click()
+    }
+    await forwardDialog.locator('img').click()
+    await page.locator('#image-lightbox-dialog[open]').waitFor()
+    await page.keyboard.press('Escape')
+    await page.locator('#close-forward').click()
+    assert.equal(await forwardDialog.locator('.forward-node').count(), 0)
+    await openForward('message-420')
+    const original = await fixture.store.getMessage(fixture.conversation.id, 'message-420')
+    broadcast('message-update', { ...original, status: 'recalled' })
+    await forwardDialog.waitFor({ state: 'hidden' })
+    assert.equal(await forwardDialog.locator('.forward-node').count(), 0)
+    broadcast('message-update', original)
+    await card.waitFor()
+    if (!mobile) await page.emulateMedia({ colorScheme: 'light' })
+  }
   const verifyVideoDownloads = async () => {
     const videoLink = row('message-435').getByRole('link', { name: `下载${videoName}`, exact: true })
     assert.match(await videoLink.getAttribute('href'), /^\/api\/conversations\/group%3Afixture\/messages\/message-435\/videos\/0\/download\?accountId=/)
@@ -497,7 +546,8 @@ try {
     assert.equal(download.suggestedFilename(), videoName)
     assert.equal(await download.failure(), null)
     assert.deepEqual(await readFile(await download.path()), videoBytes)
-    const forwardedVideos = row('message-433').locator('.forward-attachment a[href*="/videos/"]')
+    await openForward('message-433')
+    const forwardedVideos = forwardDialog.locator('.forward-attachment a[href*="/videos/"]')
     assert.equal(await forwardedVideos.count(), 2)
     assert.match(await forwardedVideos.nth(0).getAttribute('href'), /\/videos\/1\/download/)
     assert.match(await forwardedVideos.nth(1).getAttribute('href'), /\/videos\/2\/download/)
@@ -511,6 +561,8 @@ try {
     const unnamedDownload = await unnamedEvent
     assert.ok(unnamedDownload.suggestedFilename().endsWith('.mp4'))
     assert.equal(await unnamedDownload.failure(), null)
+    await page.keyboard.press('Escape')
+    await forwardDialog.waitFor({ state: 'hidden' })
     assert.match(await row('message-433').getByRole('link', { name: '下载音频', exact: true }).getAttribute('href'), /\/audios\/3\/download/)
   }
   const verifyAudioDownloads = async () => {
@@ -528,9 +580,10 @@ try {
     }
     assert.equal(await row('message-431').getByRole('link', { name: '下载 WAV', exact: true }).count(), 0)
     assert.equal(await row('message-431').getByRole('link', { name: '打开普通文件.amr', exact: true }).getAttribute('href'), 'https://audio.example/file')
-    assert.match(await row('message-433').getByRole('link', { name: '下载转发语音.amr', exact: true }).getAttribute('href'), /\/audios\/1\/download/)
-    assert.match(await row('message-433').getByRole('link', { name: '下载嵌套语音.amr', exact: true }).getAttribute('href'), /\/audios\/2\/download/)
-    const nested = row('message-433').getByRole('link', { name: '下载 WAV', exact: true })
+    await openForward('message-433')
+    assert.match(await forwardDialog.getByRole('link', { name: '下载转发语音.amr', exact: true }).getAttribute('href'), /\/audios\/1\/download/)
+    assert.match(await forwardDialog.getByRole('link', { name: '下载嵌套语音.amr', exact: true }).getAttribute('href'), /\/audios\/2\/download/)
+    const nested = forwardDialog.getByRole('link', { name: '下载 WAV', exact: true })
     const event = page.waitForEvent('download')
     await nested.click()
     const download = await event
@@ -538,6 +591,8 @@ try {
     assert.equal(await download.failure(), null)
     assert.deepEqual(await readFile(await download.path()), wavBytes)
     assert.equal(await page.locator('audio').count(), 2)
+    await page.locator('#close-forward').click()
+    assert.equal(await page.locator('audio').count(), 1)
     assert.equal(await row('message-431').locator('audio').count(), 0)
     await original.scrollIntoViewIfNeeded()
     const bounds = await original.boundingBox()
@@ -571,11 +626,16 @@ try {
     assert.equal(await original.evaluate((element) => element === document.querySelector('.message-row[data-message-id="message-432"] audio')), true)
     assert.equal(await audio().evaluate((element) => element.paused), false)
 
-    const nested = row('message-433').locator('audio')
+    await openForward('message-433')
+    const nested = forwardDialog.locator('audio')
     await start(nested)
     assert.equal(await audio().evaluate((element) => element.paused && element.currentTime === 0), true)
-    await row('message-433').getByRole('button', { name: '停止语音', exact: true }).click()
+    await forwardDialog.getByRole('button', { name: '停止语音', exact: true }).click()
     assert.equal(await nested.evaluate((element) => element.paused && element.currentTime === 0), true)
+    await start(nested)
+    const forwardedAudio = await nested.elementHandle()
+    await page.locator('#close-forward').click()
+    assert.ok(await forwardedAudio.evaluate((element) => element.paused && !element.getAttribute('src')))
     await start(audio())
     await row('message-432').scrollIntoViewIfNeeded()
     const bounds = await audio().boundingBox()
@@ -618,6 +678,7 @@ try {
     await row('message-432').getByRole('button', { name: '停止语音', exact: true }).click()
     assert.equal(await audio().evaluate((element) => element.paused && element.currentTime === 0), true)
   }
+  await verifyForward()
   await verifyVideoDownloads()
   await verifyAudioDownloads()
   await verifyAudioPlayback()
@@ -693,6 +754,7 @@ try {
 
   await page.setViewportSize({ width: 390, height: 844 })
   await selectFixture()
+  await verifyForward()
   await verifyVideoDownloads()
   await verifyAudioDownloads()
   await verifyAudioPlayback()
@@ -826,7 +888,7 @@ try {
   assert.equal(await page.locator('.message-row').count(), 2)
   assert.equal(await page.locator('.message-highlighted').count(), 0)
   assert.deepEqual(errors, [])
-  console.log('Browser checks passed: Markdown formatting/QQ images/mentions/safety/layout/source copy; WAV playback/seek/single audio/refresh/recall/account switch/retry; audio/video downloads; desktop/mobile/touch; references and copy regression.')
+  console.log('Browser checks passed: Markdown, media, forwarded chat cards and dialogs, audio playback and downloads, desktop/mobile/touch, references and copying.')
   console.log(`Screenshots: ${outputDirectory}`)
 } finally {
   await browser.close()

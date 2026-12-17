@@ -43,6 +43,7 @@ function fixture() {
     botAppid: '',
     botAccountId: '',
     connectionOperation: 0,
+    pendingQrLogin: null as AbortController | null,
     shuttingDown: false,
     shutdownPromise: null as Promise<void> | null,
     botStops: new WeakMap(),
@@ -64,7 +65,7 @@ function fixture() {
   }
   const api = runInNewContext(`${compiled}\n({ connectBot, disconnectBot, shutdown })`, context) as {
     connectBot(): Promise<void>
-    disconnectBot(): Promise<void>
+    disconnectBot(): Promise<number>
     shutdown(): Promise<void>
   }
   return { context, api, instances, errors, exits, process, FakeBot }
@@ -253,6 +254,16 @@ test('failed stops retain the old instance, block replacement until cleanup succ
   assert.equal(context.bot, instances[1])
   assert.equal(context.state, 'connected')
   assert.equal(attempts, 3)
+})
+
+test('disconnect and shutdown cancel any pending QR authorization', async () => {
+  const { context, api } = fixture()
+  context.pendingQrLogin = new AbortController()
+  await api.disconnectBot()
+  assert.ok(context.pendingQrLogin.signal.aborted)
+  context.pendingQrLogin = new AbortController()
+  await api.shutdown()
+  assert.ok(context.pendingQrLogin.signal.aborted)
 })
 
 test('shutdown waits for all started cleanup tasks even if one fails immediately', async () => {

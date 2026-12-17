@@ -79,7 +79,7 @@ test('audio downloads select original or verified WAV sources through the shared
   let mode = 'normal'
   const fetched: string[] = []
   const store = {
-    getActiveAccount: () => ({ id: 'account-a', appid: 'test', secret: '', sandbox: false, name: 'Test' }),
+    getActiveAccount: () => ({ id: 'account-a', appid: 'test', secret: '', name: 'Test' }),
     getMessage: (conversationId: string, messageId: string) => (
       conversationId === message.conversationId && messageId === message.id ? currentMessage : undefined
     ),

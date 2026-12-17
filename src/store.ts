@@ -90,6 +90,14 @@ export class JsonStore {
     this.#registry.accounts ??= []
     this.#registry.selectedAccountId ??= null
 
+    let registryChanged = false
+    for (const account of this.#registry.accounts) {
+      if ('sandbox' in account) {
+        delete account.sandbox
+        registryChanged = true
+      }
+    }
+
     if (this.#registry.accounts.length === 0) {
       const legacyConfig = await this.#readJson<BotConfig | null>(this.legacyConfigPath, null)
       if (legacyConfig?.appid && legacyConfig.secret) {
@@ -97,12 +105,11 @@ export class JsonStore {
           id: randomUUID(),
           appid: legacyConfig.appid,
           secret: legacyConfig.secret,
-          sandbox: legacyConfig.sandbox === true,
           name: `Bot ${legacyConfig.appid}`,
         }
         this.#registry.accounts.push(account)
         this.#registry.selectedAccountId = account.id
-        await this.#writeJson(this.accountsPath, this.#registry)
+        registryChanged = true
       }
     }
 
@@ -111,8 +118,9 @@ export class JsonStore {
       !this.#registry.accounts.some((account) => account.id === this.#registry.selectedAccountId)
     ) {
       this.#registry.selectedAccountId = this.#registry.accounts[0]?.id ?? null
-      await this.#writeJson(this.accountsPath, this.#registry)
+      registryChanged = true
     }
+    if (registryChanged) await this.#writeJson(this.accountsPath, this.#registry)
     this.#recentIncoming.clear()
   }
 
@@ -130,7 +138,7 @@ export class JsonStore {
   async getConfig(): Promise<BotConfig | null> {
     const account = this.getActiveAccount()
     if (!account) return null
-    return { appid: account.appid, secret: account.secret, sandbox: account.sandbox }
+    return { appid: account.appid, secret: account.secret }
   }
 
   listAccounts(): PublicBotAccount[] {
@@ -138,27 +146,26 @@ export class JsonStore {
       id: account.id,
       appid: account.appid,
       name: account.name,
-      sandbox: account.sandbox,
       secretConfigured: Boolean(account.secret),
       selected: account.id === this.#registry.selectedAccountId,
     }))
   }
 
-  async saveAccount(input: Omit<BotAccount, 'id'>, accountId?: string): Promise<BotAccount> {
-    if (!input.appid || !input.secret) throw new Error('AppID 和 Secret 均为必填项')
+  async saveAccount({ appid, secret, name }: Omit<BotAccount, 'id'>, accountId?: string): Promise<BotAccount> {
+    if (!appid || !secret) throw new Error('AppID 和 Secret 均为必填项')
     return this.#enqueue(async () => {
       const registry = structuredClone(this.#registry)
-      const duplicate = registry.accounts.some((account) => account.appid === input.appid && account.id !== accountId)
+      const duplicate = registry.accounts.some((account) => account.appid === appid && account.id !== accountId)
       if (duplicate) throw new Error('该 AppID 已存在')
 
       let account: BotAccount
       if (accountId) {
         const index = registry.accounts.findIndex((item) => item.id === accountId)
         if (index < 0) throw new Error('Bot 账号不存在')
-        account = { ...registry.accounts[index], ...input, id: accountId }
+        account = { ...registry.accounts[index], appid, secret, name }
         registry.accounts[index] = account
       } else {
-        account = { ...input, id: randomUUID() }
+        account = { id: randomUUID(), appid, secret, name }
         registry.accounts.push(account)
       }
       registry.selectedAccountId = account.id

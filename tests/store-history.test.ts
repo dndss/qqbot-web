@@ -17,22 +17,62 @@ function message(id: string, timestamp: number): StoredMessage {
     senderName: 'Sender', content: id, timestamp, status: 'received' }
 }
 
-async function fixture(t: TestContext) {
+async function temporaryStore(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'web-qq-store-history-'))
   t.after(() => {
     assert.equal(dirname(resolve(root)), resolve(tmpdir()))
     assert.ok(basename(root).startsWith('web-qq-store-history-'))
     return rm(root, { recursive: true, force: true })
   })
-  const store = new JsonStore(root)
+  return new JsonStore(root)
+}
+
+async function fixture(t: TestContext) {
+  const store = await temporaryStore(t)
+  const root = store.dataDirectory
   await store.initialize()
-  const account = await store.saveAccount({ appid: 'history', secret: 'test', name: 'History', sandbox: true })
+  const account = await store.saveAccount({ appid: 'history', secret: 'test', name: 'History' })
   const bot = join(root, 'bots', account.id)
   const source = join(bot, 'messages', 'groups', 'id_archive')
   await mkdir(source, { recursive: true })
   await writeFile(join(bot, 'conversations.json'), JSON.stringify([conversation]))
   return { store, account, root, bot, source }
 }
+
+test('startup removes the retired setting from all accounts without changing selection or credentials', async (t) => {
+  const store = await temporaryStore(t)
+  const first = { id: 'first', appid: 'a', secret: 'secret-a', name: 'First' }
+  const second = { id: 'second', appid: 'b', secret: 'secret-b', name: 'Second' }
+  await writeFile(store.accountsPath, JSON.stringify({
+    selectedAccountId: second.id,
+    accounts: [{ ...first, sandbox: false }, { ...second, sandbox: true }],
+  }))
+
+  await store.initialize()
+  assert.deepEqual(store.getActiveAccount(), second)
+  assert.deepEqual(await store.getConfig(), { appid: 'b', secret: 'secret-b' })
+  assert.deepEqual(store.listAccounts(), [
+    { id: 'first', appid: 'a', name: 'First', secretConfigured: true, selected: false },
+    { id: 'second', appid: 'b', name: 'Second', secretConfigured: true, selected: true },
+  ])
+  assert.deepEqual(JSON.parse(await readFile(store.accountsPath, 'utf8')), {
+    selectedAccountId: second.id, accounts: [first, second],
+  })
+})
+
+test('legacy import and account edits persist only supported settings', async (t) => {
+  const store = await temporaryStore(t)
+  const oldConfig = { appid: 'legacy', secret: 'test-only', sandbox: true }
+  await writeFile(store.legacyConfigPath, JSON.stringify(oldConfig))
+  await store.initialize()
+  const id = store.getActiveAccount()!.id
+  const account = { id, appid: 'legacy', secret: 'test-only', name: 'Bot legacy' }
+  assert.deepEqual(store.getActiveAccount(), account)
+  await store.saveAccount({ ...oldConfig, name: 'Updated' }, id)
+  assert.deepEqual(JSON.parse(await readFile(store.accountsPath, 'utf8')), {
+    selectedAccountId: id, accounts: [{ ...account, name: 'Updated' }],
+  })
+})
 
 test('startup skips conversation and history files, and the latest page stops at the required date', async (t) => {
   const { root, bot, source } = await fixture(t)
@@ -97,7 +137,7 @@ test('99 inbound IDs are retained for deduplication and the archive remains auth
   const reloaded = new JsonStore(root)
   await reloaded.initialize()
   await assert.rejects(reloaded.addMessage(conversation, oldestCached), /聊天记录解析失败/)
-  const other = await store.saveAccount({ appid: 'other', secret: 'test', name: 'Other', sandbox: true })
+  const other = await store.saveAccount({ appid: 'other', secret: 'test', name: 'Other' })
   await store.selectAccount(account.id)
   await assert.rejects(store.addMessage(conversation, oldestCached), /聊天记录解析失败/)
   const switched = store.selectAccount(other.id)

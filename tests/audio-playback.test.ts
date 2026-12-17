@@ -47,7 +47,7 @@ test('WAV playback serves verified byte ranges without caching whole files', asy
   await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
   const origin = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`
   const store = {
-    getActiveAccount: () => ({ id: accountId, appid: 'test', secret: '', name: 'Test', sandbox: false }),
+    getActiveAccount: () => ({ id: accountId, appid: 'test', secret: '', name: 'Test' }),
     getMessage: (conversation: string, id: string) => conversation === message.conversationId && id === message.id ? message : undefined,
   }
   const loader = async (source: URL, signal: AbortSignal, options?: { range?: string }): Promise<IncomingMessage> => {

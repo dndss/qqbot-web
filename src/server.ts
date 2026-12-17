@@ -3,10 +3,11 @@ import { mkdir, open, readFile, unlink } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
-import { Bot, ReceiverMode, segment } from 'qq-official-bot'
+import { Bot, type Message, ReceiverMode, segment } from 'qq-official-bot'
 import { MediaCache } from './media-cache.ts'
 import { handleMediaRequest } from './media-download.ts'
 import { messageElementUrl, normalizeMediaPart } from './message-media.ts'
+import { QrLoginError, waitForQrLogin } from './qr-login.ts'
 import {
   cacheForwardImages,
   hasUncachedForwardImages,
@@ -14,7 +15,7 @@ import {
   parseForwardText,
 } from './forward-message.ts'
 import { JsonStore } from './store.ts'
-import type { BotConfig, Conversation, ConversationType, ForwardMessagePart, GroupBotState, IncomingMessageLike, MessagePage, MessagePart, SenderRole, StoredMessage } from './types.ts'
+import type { Conversation, ConversationType, ForwardMessagePart, GroupBotState, IncomingMessageLike, MessagePage, MessagePart, SenderRole, StoredMessage } from './types.ts'
 
 type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error'
 
@@ -54,6 +55,7 @@ let botAccountId = ''
 let connectionState: ConnectionState = 'disconnected'
 let connectionError = ''
 let connectionOperation = 0
+let pendingQrLogin: AbortController | null = null
 let shuttingDown = false
 let shutdownPromise: Promise<void> | null = null
 const botStops = new WeakMap<Bot, Promise<void>>()
@@ -87,7 +89,8 @@ function publish(event: string, data: unknown): void {
 
 function setConnectionState(state: ConnectionState, error = ''): void {
   connectionState = state
-  connectionError = error
+  const secret = store.getActiveAccount()?.secret
+  connectionError = secret ? error.replaceAll(secret, '***') : error
   publish('status', statusPayload())
 }
 
@@ -454,7 +457,6 @@ async function connectBot(): Promise<void> {
     nextBot = new Bot({
       appid: config.appid,
       secret: config.secret,
-      sandbox: config.sandbox,
       removeAt: false,
       logLevel: 'info',
       maxRetry: 10,
@@ -463,7 +465,7 @@ async function connectBot(): Promise<void> {
     })
     const accountId = account.id
     for (const eventType of ['message.group', 'message.private.friend'] as const) {
-      nextBot.on(eventType, (event) => receiveMessage(event as IncomingMessageLike, accountId, eventType))
+      nextBot.on(eventType, (event: Message) => receiveMessage(event as IncomingMessageLike, accountId, eventType))
     }
     bot = nextBot
     botAppid = config.appid
@@ -520,6 +522,7 @@ function stopBot(current: Bot): Promise<void> {
 }
 
 async function stopCurrentBot(): Promise<void> {
+  pendingQrLogin?.abort()
   const current = bot
   clearCurrentBot()
   for (const failed of failedBotStops) stopBot(failed)
@@ -530,11 +533,12 @@ async function stopCurrentBot(): Promise<void> {
   if (errors.length > 1) throw new AggregateError(errors, '机器人停止失败')
 }
 
-async function disconnectBot(): Promise<void> {
+async function disconnectBot(): Promise<number> {
   const operation = ++connectionOperation
   try {
     await stopCurrentBot()
     if (operation === connectionOperation) setConnectionState('disconnected')
+    return operation
   } catch (error) {
     if (operation === connectionOperation) setConnectionState('error', errorMessage(error))
     throw error
@@ -790,6 +794,40 @@ function sdkOperationError(error: unknown): Error {
   return new Error(code ? `${messages[code] || data?.message || errorMessage(error)}（${code}）` : errorMessage(error))
 }
 
+async function getGroupAnnouncements(conversation: Conversation, accountId: string, params: URLSearchParams) {
+  const instance = requireCurrentBot(accountId)
+  if (conversation.type !== 'group') throw new Error('只有群聊支持查询群公告')
+  if (typeof instance.getGroupAnnouncements !== 'function') throw new Error('当前 SDK 不支持群公告，请刷新服务端依赖并重启工作台')
+  const limit = Number(params.get('limit') ?? 10)
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error('limit 必须是 1 到 50 之间的整数')
+  const cursor = params.get('cursor')
+  const operation = connectionOperation
+  const page = await instance.getGroupAnnouncements(conversation.targetId, {
+    limit, ...(cursor ? { cursor } : {}),
+  }).catch((error) => {
+    const failure = sdkOperationError(error)
+    if (error?.response?.status === 403 || /权限|白名单|forbidden/i.test(failure.message)) {
+      throw new Error(`${failure.message}。请确认机器人已加入群公告接口白名单`)
+    }
+    throw failure
+  })
+  assertCurrentOperation(instance, accountId, operation)
+  if (!Array.isArray(page?.announces)) throw new Error('QQ 返回的群公告列表格式异常')
+  return {
+    announcements: page.announces.map((item) => ({
+      type: item.type,
+      content: item.content,
+      publishTime: item.publish_time,
+      pinned: item.pinned,
+      publisherOpenid: item.publisher_openid,
+      publisherName: item.publisher_name,
+      readCount: item.read_count,
+      images: Array.isArray(item.images) ? item.images : [],
+    })),
+    nextCursor: page.next_cursor || '',
+  }
+}
+
 async function refreshUserProfile(conversation: Conversation, accountId: string): Promise<Conversation> {
   const instance = requireCurrentBot(accountId)
   if (conversation.type !== 'private') throw new Error('只有私聊支持用户资料查询')
@@ -878,10 +916,94 @@ async function readJson(request: IncomingMessage): Promise<Record<string, unknow
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
 }
 
+async function handleQrLogin(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  if (request.headers['sec-fetch-site'] === 'cross-site' || request.headers['content-type']?.split(';')[0] !== 'application/json') {
+    sendJson(response, 403, { error: '请从工作台发起扫码登录' })
+    return
+  }
+  const payload = await readJson(request)
+  const accountId = String(payload.accountId ?? '')
+  if (accountId && accountId !== store.getActiveAccount()?.id) {
+    sendJson(response, 409, { error: 'Bot 账号已切换，请重新打开设置' })
+    return
+  }
+  if (response.destroyed) return
+  if (shuttingDown) {
+    sendJson(response, 503, { error: '服务正在关闭' })
+    return
+  }
+
+  // 工作台同时只有一个待确认的登录。二维码不能通过全局 SSE 广播。
+  pendingQrLogin?.abort()
+  const controller = new AbortController()
+  pendingQrLogin = controller
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5 * 60_000)])
+  const cancel = () => controller.abort()
+  response.once('close', cancel)
+  response.writeHead(200, {
+    'Content-Type': 'application/x-ndjson; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Accel-Buffering': 'no',
+    'X-Content-Type-Options': 'nosniff',
+  })
+  const send = (event: object) => {
+    if (!response.destroyed) response.write(JSON.stringify(event) + '\n')
+  }
+  send({ type: 'starting' })
+  let failure = '无法发起 QQ 扫码登录，请稍后重试。'
+  try {
+    const credentials = await waitForQrLogin(signal, send)
+    signal.throwIfAborted()
+    const existing = store.listAccounts().find((account) => account.appid === credentials.appid)
+    if (accountId && existing?.id !== accountId) {
+      send({ type: 'error', message: '扫码的机器人与当前账号不符。请重新扫码，或通过「添加 Bot」登录其他机器人。' })
+      return
+    }
+
+    // 手机已确认，后续保存和连接独立于页面是否仍然打开。
+    pendingQrLogin = null
+    response.off('close', cancel)
+    send({ type: 'authorized' })
+    failure = '无法断开当前机器人，请稍后重试。'
+    const operation = await disconnectBot()
+    if (shuttingDown || connectionOperation !== operation) throw new QrLoginError('连接操作已取消。')
+    failure = '授权成功，但账号保存失败。请检查数据目录的写入权限。'
+    const saved = await store.saveAccount({
+      ...credentials, name: existing?.name || `Bot ${credentials.appid}`,
+    }, existing?.id)
+    failure = '账号已保存，无法加载会话，请检查本地数据。'
+    const snapshot = { accounts: store.listAccounts(), conversations: await store.listConversations(), status: statusPayload() }
+    if (shuttingDown || connectionOperation !== operation || store.getActiveAccount()?.id !== saved.id) {
+      send({ type: 'error', message: '账号已保存，连接操作已被其他请求取消。' })
+      return
+    }
+    publish('reset', snapshot)
+    send({ type: 'saved', snapshot })
+    failure = '机器人账号已保存，连接失败。请检查连接状态后重试。'
+    await connectBot()
+    send({ type: 'connected', status: statusPayload() })
+  } catch (error) {
+    if (error instanceof QrLoginError) failure = error.message
+    if (signal.aborted && error === signal.reason) {
+      failure = signal.reason?.name === 'TimeoutError' ? '扫码已超时，请刷新二维码。' : '扫码已取消，请重新发起。'
+    }
+    send({ type: 'error', message: failure })
+  } finally {
+    response.off('close', cancel)
+    if (pendingQrLogin === controller) pendingQrLogin = null
+    response.end()
+  }
+}
+
 async function handleApi(request: IncomingMessage, response: ServerResponse, url: URL): Promise<boolean> {
   if (await handleMediaRequest(request, response, url, store)) return true
   if (url.pathname === '/api/status' && request.method === 'GET') {
     sendJson(response, 200, statusPayload())
+    return true
+  }
+
+  if (url.pathname === '/api/qr-login' && request.method === 'POST') {
+    await handleQrLogin(request, response)
     return true
   }
 
@@ -891,7 +1013,6 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
       accountId: account?.id ?? null,
       name: account?.name ?? '',
       appid: account?.appid ?? '',
-      sandbox: account?.sandbox ?? false,
       secretConfigured: Boolean(account?.secret),
     })
     return true
@@ -909,7 +1030,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     if (!appid || !secret) throw new Error('AppID 和 Secret 均为必填项')
     if (accountId && !current) throw new Error('Bot 账号不存在')
     await disconnectBot()
-    const saved = await store.saveAccount({ appid, secret, sandbox: payload.sandbox === true, name }, accountId)
+    const saved = await store.saveAccount({ appid, secret, name }, accountId)
     publish('reset', { accounts: store.listAccounts(), conversations: await store.listConversations(), status: statusPayload() })
     sendJson(response, 200, { ok: true, accountId: saved.id })
     return true
@@ -974,6 +1095,19 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
 
   if (url.pathname === '/api/conversations' && request.method === 'GET') {
     sendJson(response, 200, await store.listConversations())
+    return true
+  }
+
+  const announcementsMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/announcements$/)
+  if (announcementsMatch && request.method === 'GET') {
+    const accountId = url.searchParams.get('accountId') ?? ''
+    requireCurrentBot(accountId)
+    const conversation = await store.getConversation(decodeURIComponent(announcementsMatch[1]), accountId)
+    if (!conversation) {
+      sendJson(response, 404, { error: '会话不存在' })
+      return true
+    }
+    sendJson(response, 200, await getGroupAnnouncements(conversation, accountId, url.searchParams))
     return true
   }
 

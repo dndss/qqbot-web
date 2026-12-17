@@ -27,7 +27,7 @@ export class Client<T extends ReceiverMode, M extends ApplicationPlatform = Appl
     constructor(public readonly config: Client.Config<T, M>) {
         super();
         this.request = axios.create({
-            baseURL: config.sandbox ? 'https://sandbox.api.sgroup.qq.com' : 'https://api.sgroup.qq.com',
+            baseURL: 'https://api.bot.qq.com',
             timeout: config.timeout ?? 5000,
             headers: {
                 'User-Agent': 'BotNodeSDK/0.0.1'
@@ -240,7 +240,6 @@ export namespace Client {
     export type Config<T extends ReceiverMode=ReceiverMode, M extends ApplicationPlatform = ApplicationPlatform> = {
         appid: string;
         secret: string;
-        sandbox?: boolean;
         timeout?: number;
         maxRetry?: number;
         dataDir?: string;

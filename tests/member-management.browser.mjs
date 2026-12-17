@@ -14,7 +14,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE
 const directory = await mkdtemp(join(tmpdir(), 'web-qq-member-browser-'))
 const store = new JsonStore(directory)
 await store.initialize()
-const account = await store.saveAccount({ appid: 'test', secret: 'test', name: '测试机器人', sandbox: true })
+const account = await store.saveAccount({ appid: 'test', secret: 'test', name: '测试机器人' })
 const group = { id: 'group:g', type: 'group', targetId: 'g', title: '测试群', subtitle: '群聊', unread: 0, updatedAt: Date.now(), lastMessage: '' }
 const contact = { ...group, id: 'private:u', type: 'private', targetId: 'u', title: '旧昵称', subtitle: '私聊' }
 const message = { id: 'm', conversationId: group.id, direction: 'incoming', senderId: 'member', senderOpenid: 'member', senderName: '群名片', content: '测试群消息', timestamp: Date.now(), status: 'received' }
@@ -26,12 +26,33 @@ const operations = source.slice(source.indexOf('function requireCurrentBot('), s
 const routes = source.slice(source.indexOf('async function handleApi('), source.indexOf('const mimeTypes:'))
 const streams = new Set()
 let profileCalls = 0
+let announcementCalls = 0
 let removalCalls = 0
 let releaseRemoval
 const removalGate = new Promise((resolve) => { releaseRemoval = resolve })
 const context = {
   store, botAccountId: account.id, connectionState: 'connected', connectionOperation: 1, shuttingDown: false,
   bot: {
+    getGroupAnnouncements: async (id, { cursor, limit }) => {
+      announcementCalls++
+      assert.equal(id, 'g')
+      assert.equal(limit, 10)
+      const post = {
+        type: 'announcement', publisher_name: '值班小熊', publish_time: '2026-12-14T10:00:00+08:00',
+        pinned: true, read_count: 25, content: '周末活动改到下午三点，集合地点不变。', images: ['https://avatar.example/post.png'],
+      }
+      if (cursor) {
+        assert.equal(cursor, 'a+/=')
+        return { announces: [{ ...post, pinned: false, content: '上一期公告', images: [] }], next_cursor: '' }
+      }
+      return {
+        announces: [
+          { ...post, type: 'instruction', pinned: false, read_count: 0, content: '欢迎入群！\n请先阅读群规。', images: [] },
+          post,
+        ],
+        next_cursor: 'a+/=',
+      }
+    },
     getUserInfo: async () => { profileCalls++; return { username: '资料昵称', avatar: 'https://avatar.example/profile.png', allow_proactive_msg: false } },
     batchRemoveGroupMembers: async (groupId, members) => {
       assert.equal(groupId, 'g'); assert.deepEqual([...members], ['member'])
@@ -76,6 +97,7 @@ const select = async (title) => page.getByRole('button', { name: new RegExp(titl
 try {
   await page.goto(`http://127.0.0.1:${server.address().port}`)
   await select('旧昵称')
+  assert.equal(await page.locator('#open-announcements').isVisible(), false)
   await page.locator('#refresh-bot-state').getByText('获取资料', { exact: true }).waitFor()
   assert.equal(profileCalls, 0)
   await page.locator('#refresh-bot-state').click()
@@ -84,6 +106,26 @@ try {
   assert.equal(profileCalls, 1)
   await page.screenshot({ path: join(screenshots, 'desktop-profile.png'), fullPage: true })
   await select('测试群')
+  const announcements = page.locator('#announcements-dialog')
+  const list = page.locator('#announcements-list')
+  assert.equal(announcementCalls, 0)
+  await page.locator('#open-announcements').click()
+  await list.getByText('入群须知').waitFor()
+  assert.equal(announcementCalls, 1)
+  assert.match(await list.innerText(), /置顶[\s\S]*25 人已读/)
+  assert.doesNotMatch(await list.innerText(), /0 人已读/)
+  await list.locator('img').click()
+  await page.locator('#image-lightbox-dialog[open]').waitFor()
+  await page.keyboard.press('Escape')
+  await page.locator('#announcements-next').click()
+  await list.getByText('上一期公告').waitFor()
+  assert.equal(await list.locator('article').count(), 1)
+  assert.equal(await page.locator('#announcements-next').isDisabled(), true)
+  await page.locator('#announcements-prev').click()
+  await list.getByText('入群须知').waitFor()
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => !document.querySelector('#announcements-list').childElementCount)
+  assert.equal(await announcements.isVisible(), false)
   const row = page.locator('.message-row[data-message-id="m"]')
   await row.locator('.message-avatar').click({ button: 'right' })
   assert.equal(await page.locator('#context-menu').getByText('移出群聊…', { exact: true }).count(), 1)
@@ -117,8 +159,34 @@ try {
   assert.equal(await page.locator('#context-menu').getByText('移出群聊…', { exact: true }).count(), 1)
   await page.locator('#context-menu').getByText('移出群聊…', { exact: true }).scrollIntoViewIfNeeded()
   await page.screenshot({ path: join(screenshots, 'mobile-member-menu.png'), fullPage: true })
+  await page.keyboard.press('Escape')
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.locator('#chat-type').click()
+  await page.locator('#open-announcements').click()
+  await list.getByText('入群须知').waitFor()
+  assert.equal(await announcements.evaluate((node) => node.scrollWidth > node.clientWidth), false)
+  await page.screenshot({ path: join(screenshots, 'mobile-announcements.png') })
+  context.bot.getGroupAnnouncements = async () => { throw { response: { data: { code: 403, message: '无权限' } } } }
+  await page.locator('#announcements-next').click()
+  await page.getByText(/无权限.*白名单/).waitFor()
+  assert.equal(await list.locator('article').count(), 2)
+  context.bot.getGroupAnnouncements = async () => ({ announces: [], next_cursor: '' })
+  await page.locator('#refresh-announcements').click()
+  await page.getByText('暂无群公告').waitFor()
+  await page.keyboard.press('Escape')
+  await announcements.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('#detail-panel').isVisible(), true)
+  context.bot.getGroupAnnouncements = async () => ({
+    announces: [{ type: 'announcement', content: '<b>纯文本</b>', images: ['javascript:alert(1)'] }], next_cursor: '',
+  })
+  await page.locator('#open-announcements').click()
+  await list.getByText('<b>纯文本</b>').waitFor()
+  assert.equal(await list.locator('a, img, b').count(), 0)
+  context.publish('reset', { accounts: [], conversations: [], status: { state: 'disconnected' } })
+  await announcements.waitFor({ state: 'hidden' })
+  assert.equal(await list.locator('article').count(), 0)
   assert.deepEqual(errors, [])
-  console.log('Member browser checks passed: desktop/mobile profile details, cancel/confirm removal, duplicate protection, protected roles and retained history.')
+  console.log('Browser checks passed: profiles, member removal and desktop/mobile group announcements.')
 } finally {
   releaseRemoval()
   await browser.close()

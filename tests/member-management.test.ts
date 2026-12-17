@@ -29,6 +29,16 @@ function fixture() {
   const events: unknown[] = []
   const context = {
     bot: {
+      getGroupAnnouncements: async (id: string, options: { limit: number; cursor?: string }) => {
+        calls.push([id, { ...options }])
+        return {
+          announces: [{
+            type: 'announcement', content: '通知', publish_time: '2026-12-14T09:00:00+08:00',
+            pinned: true, publisher_openid: 'x', publisher_name: '发布者', read_count: 12, images: ['https://example.com/a.jpg'],
+          }],
+          next_cursor: options.cursor ? '' : 'a+/=',
+        }
+      },
       getUserInfo: async (openid: string) => { calls.push(openid); return { username: '新昵称', avatar: 'https://example.com/avatar.png', allow_proactive_msg: false, union_openid: 'unused' } },
       batchRemoveGroupMembers: async (groupId: string, members: string[]) => { calls.push([groupId, [...members]]); return { remove_members_result: 'success' } },
     },
@@ -48,11 +58,12 @@ function fixture() {
     shortId: (id: string) => id, openidAvatarUrl: () => 'https://example.com/fallback.png',
     getGroupDetails: async () => ({}), normalizeMessageParts: async () => [], messagePreview: () => '', senderRoles: () => [], messageSceneIndexes: () => ({}), randomUUID: () => 'generated',
   }
-  const api = runInNewContext(`${compiled}\n${normalizer}\n({ refreshUserProfile, removeGroupMember, normalizeIncoming })`, context)
+  const api = runInNewContext(`${compiled}\n${normalizer}\n({ getGroupAnnouncements, refreshUserProfile, removeGroupMember, normalizeIncoming })`, context)
   return { context, api, calls, events, conversations, messages }
 }
 
 test('installed SDK exposes the new APIs and carries actual group nicknames into Web messages', async () => {
+  assert.equal(typeof Bot.prototype.getGroupAnnouncements, 'function', '请先运行 pnpm update qq-official-bot 刷新本地 SDK')
   assert.equal(typeof Bot.prototype.getUserInfo, 'function')
   assert.equal(typeof Bot.prototype.batchRemoveGroupMembers, 'function')
   const event = MessageEvent.parse.call({ removeAt() {}, logger: { info() {} } }, 'message.group', {
@@ -71,6 +82,42 @@ test('group display names prefer member nickname with existing fallbacks; privat
   assert.equal((await api.normalizeIncoming({ ...event, sender: { user_id: 'member', user_openid: 'member' } }, 'account')).message.senderName, '用户 member')
   const privateMessage = await api.normalizeIncoming({ ...event, message_type: 'private', user_id: 'u' }, 'account')
   assert.equal(privateMessage.message.senderName, 'QQ昵称')
+})
+
+test('announcements request one page at a time and preserve opaque cursors without storing or publishing results', async () => {
+  const { api, calls, events, conversations } = fixture()
+  const first = await api.getGroupAnnouncements(group, 'account', new URLSearchParams())
+  assert.deepEqual(structuredClone(first), {
+    announcements: [{
+      type: 'announcement', content: '通知', publishTime: '2026-12-14T09:00:00+08:00',
+      pinned: true, publisherOpenid: 'x', publisherName: '发布者', readCount: 12, images: ['https://example.com/a.jpg'],
+    }],
+    nextCursor: 'a+/=',
+  })
+  const next = await api.getGroupAnnouncements(group, 'account', new URLSearchParams({ cursor: first.nextCursor, limit: '50' }))
+  assert.equal(next.nextCursor, '')
+  assert.deepEqual(calls, [['g', { limit: 10 }], ['g', { limit: 50, cursor: 'a+/=' }]])
+  assert.deepEqual(conversations.get(group.id), group)
+  assert.deepEqual(events, [])
+})
+
+test('announcements reject invalid requests, report QQ errors and discard late results after reconnect', async () => {
+  const { api, context, calls } = fixture()
+  const params = new URLSearchParams()
+  await assert.rejects(api.getGroupAnnouncements(contact, 'account', params), /只有群聊/)
+  await assert.rejects(api.getGroupAnnouncements(group, 'other', params), /账号已切换/)
+  for (const limit of ['0', '51', '1.1', 'abc']) {
+    await assert.rejects(api.getGroupAnnouncements(group, 'account', new URLSearchParams({ limit })), /limit/)
+  }
+  assert.equal(calls.length, 0)
+  context.bot.getGroupAnnouncements = async () => { throw { response: { data: { code: 403, message: '无权限' } } } }
+  await assert.rejects(api.getGroupAnnouncements(group, 'account', params), /无权限.*403/)
+  const pending = deferred<any>()
+  context.bot.getGroupAnnouncements = () => pending.promise
+  const request = api.getGroupAnnouncements(group, 'account', params)
+  context.connectionOperation++
+  pending.resolve({ announces: [], next_cursor: '' })
+  await assert.rejects(request, /连接已变化/)
 })
 
 test('profile requests coalesce, persist only needed fields and retain refreshed details on incoming messages', async () => {
@@ -163,7 +210,7 @@ test('stored profiles survive later message writes, reloads and account switches
   t.after(() => rm(directory, { recursive: true, force: true }))
   const store = new JsonStore(directory)
   await store.initialize()
-  const account = await store.saveAccount({ appid: 'a', secret: 'test', name: 'A', sandbox: true })
+  const account = await store.saveAccount({ appid: 'a', secret: 'test', name: 'A' })
   await store.addMessage(contact, { ...message, conversationId: contact.id })
   await store.updateConversation(contact.id, { userProfile: { username: '已刷新', avatar: 'https://example.com/profile.png', allowProactiveMsg: false, updatedAt: 1 } })
   await store.addMessage({ ...contact, avatarUrl: 'https://example.com/old.png' }, { ...message, id: 'm2', conversationId: contact.id })
@@ -171,7 +218,7 @@ test('stored profiles survive later message writes, reloads and account switches
   assert.equal((await store.getConversation(contact.id))?.avatarUrl, 'https://example.com/profile.png')
   await store.initialize()
   assert.equal((await store.getConversation(contact.id))?.userProfile?.allowProactiveMsg, false)
-  await store.saveAccount({ appid: 'b', secret: 'test', name: 'B', sandbox: true })
+  await store.saveAccount({ appid: 'b', secret: 'test', name: 'B' })
   assert.equal(await store.getConversation(contact.id), undefined)
   await store.selectAccount(account.id)
   assert.equal((await store.getConversation(contact.id))?.title, '已刷新')

@@ -117,7 +117,7 @@ test('downloads stream saved attachments with filenames, account isolation and c
   await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
   const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`
   const store = {
-    getActiveAccount: () => ({ id: 'account-a', appid: 'test', secret: '', sandbox: false, name: 'Test' }),
+    getActiveAccount: () => ({ id: 'account-a', appid: 'test', secret: '', name: 'Test' }),
     getMessage: (conversationId: string, messageId: string) => (
       conversationId === message.conversationId && messageId === message.id ? currentMessage : undefined
     ),

@@ -55,7 +55,6 @@ export interface GroupBotState {
 export interface BotConfig {
   appid: string
   secret: string
-  sandbox: boolean
 }
 
 export interface BotAccount extends BotConfig {
@@ -67,7 +66,6 @@ export interface PublicBotAccount {
   id: string
   appid: string
   name: string
-  sandbox: boolean
   secretConfigured: boolean
   selected: boolean
 }

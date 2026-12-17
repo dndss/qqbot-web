@@ -17,7 +17,7 @@
         } catch {}
       })()
     </script>
-    <link rel="stylesheet" href="/styles.css?v=28" />
+    <link rel="stylesheet" href="/styles.css?v=32" />
   </head>
   <body>
     <main id="app-shell" class="app-shell">
@@ -72,7 +72,13 @@
             </div>
             <h1>QQ Bot 消息工作台</h1>
             <p>连接机器人后，收到的群聊和 C2C 私聊消息会出现在这里。</p>
-            <button id="empty-settings-button" class="primary-button" type="button">配置机器人</button>
+            <div class="empty-actions">
+              <button id="empty-qr-button" class="primary-button" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5M3 12h18"/></svg>
+                扫码登录
+              </button>
+              <button id="empty-settings-button" class="secondary-button" type="button">配置机器人</button>
+            </div>
           </div>
         </div>
 
@@ -234,6 +240,11 @@
           <strong id="detail-title">尚未选择会话</strong>
           <span id="detail-subtitle">—</span>
         </div>
+        <button id="open-announcements" class="hidden" type="button" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h5l10-4v16L9 16H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2Zm5 0v8m-4 0 1 5h4l-1-5m13-6v4"/></svg>
+          群公告
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        </button>
         <dl id="detail-list" class="detail-list"></dl>
         <div class="protocol-note">
           <strong>官方协议说明</strong>
@@ -242,42 +253,78 @@
       </aside>
     </main>
 
-    <dialog id="settings-dialog">
+    <dialog id="announcements-dialog" aria-labelledby="announcements-title" aria-describedby="announcements-group">
+      <div class="dialog-header">
+        <div>
+          <h2 id="announcements-title">群公告</h2>
+          <p id="announcements-group"></p>
+        </div>
+        <button id="refresh-announcements" class="icon-button" type="button" title="刷新最新公告" aria-label="刷新最新公告">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-1.5 6M20 5v6h-6"/></svg>
+        </button>
+        <button id="close-announcements" class="icon-button" type="button" aria-label="关闭群公告" autofocus>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="announcements-list" tabindex="0" aria-label="公告列表"></div>
+      <p id="announcements-status" role="status"></p>
+      <nav id="announcements-pages" class="hidden" aria-label="群公告翻页">
+        <button id="announcements-prev" class="small-button" type="button">上一页</button>
+        <span id="announcements-page" aria-live="polite"></span>
+        <button id="announcements-next" class="small-button" type="button">下一页</button>
+      </nav>
+    </dialog>
+
+    <dialog id="settings-dialog" aria-labelledby="settings-title">
       <form id="settings-form" class="settings-form">
         <div class="dialog-header">
           <div>
             <h2 id="settings-title">机器人设置</h2>
-            <p>凭据仅保存在当前服务端，不会返回浏览器。</p>
+            <p>App Secret 仅保存在当前服务端。</p>
           </div>
           <button id="close-settings" class="icon-button" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
-        <input id="account-id-input" name="accountId" type="hidden" />
-        <label>
-          <span>显示名称</span>
-          <input id="account-name-input" name="name" autocomplete="off" placeholder="例如：客服机器人" />
-        </label>
-        <label>
-          <span>AppID</span>
-          <input id="appid-input" name="appid" required autocomplete="off" placeholder="QQ 开放平台 AppID" />
-        </label>
-        <label>
-          <span>App Secret</span>
-          <input id="secret-input" name="secret" type="password" autocomplete="new-password" placeholder="留空则保持现有 Secret" />
-          <small id="secret-hint"></small>
-        </label>
-        <label class="checkbox-label">
-          <input id="sandbox-input" name="sandbox" type="checkbox" />
-          <span>使用沙箱环境</span>
-        </label>
-        <div id="settings-error" class="form-error"></div>
-        <div class="dialog-actions">
-          <button id="delete-account" class="danger-button hidden" type="button">删除账号</button>
-          <span class="dialog-spacer"></span>
-          <button id="cancel-settings" class="secondary-button" type="button">取消</button>
-          <button class="primary-button" type="submit">保存并连接</button>
+        <div class="login-methods" role="group" aria-label="登录方式">
+          <button id="manual-method" type="button" aria-pressed="true" aria-controls="manual-settings">手动填写</button>
+          <button id="qr-method" type="button" aria-pressed="false" aria-controls="qr-settings">扫码登录</button>
         </div>
+        <input id="account-id-input" name="accountId" type="hidden" />
+        <fieldset id="manual-settings">
+          <label>
+            <span>显示名称</span>
+            <input id="account-name-input" name="name" autocomplete="off" placeholder="例如：客服机器人" />
+          </label>
+          <label>
+            <span>AppID</span>
+            <input id="appid-input" name="appid" required autocomplete="off" placeholder="QQ 开放平台 AppID" />
+          </label>
+          <label>
+            <span>App Secret</span>
+            <input id="secret-input" name="secret" type="password" autocomplete="new-password" placeholder="留空则保持现有 Secret" />
+            <small id="secret-hint"></small>
+          </label>
+          <div id="settings-error" class="form-error" role="alert"></div>
+          <div class="dialog-actions">
+            <button id="delete-account" class="danger-button hidden" type="button">删除账号</button>
+            <span class="dialog-spacer"></span>
+            <button id="cancel-settings" class="secondary-button" type="button">取消</button>
+            <button class="primary-button" type="submit">保存并连接</button>
+          </div>
+        </fieldset>
+        <section id="qr-settings" class="hidden" aria-label="手机 QQ 扫码登录">
+          <div class="qr-frame">
+            <img id="qr-image" class="hidden" alt="手机 QQ 机器人授权二维码" />
+            <span id="qr-placeholder" aria-hidden="true"></span>
+          </div>
+          <p id="qr-status" role="status"></p>
+          <p id="qr-hint"></p>
+          <div class="dialog-actions">
+            <button id="cancel-qr" class="secondary-button" type="button">取消</button>
+            <button id="refresh-qr" class="primary-button" type="button">刷新二维码</button>
+          </div>
+        </section>
       </form>
     </dialog>
 
@@ -300,6 +347,19 @@
           <button id="dismiss-message-data" class="primary-button" type="button">关闭</button>
         </div>
       </div>
+    </dialog>
+
+    <dialog id="forward-dialog" aria-labelledby="forward-dialog-title">
+      <header class="forward-toolbar">
+        <h2 id="forward-dialog-title">转发的聊天记录</h2>
+        <button id="expand-forward" type="button" class="icon-button" title="最大化" aria-label="最大化">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+        </button>
+        <button id="close-forward" type="button" class="icon-button" aria-label="关闭转发记录" title="关闭" autofocus>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </header>
+      <div id="forward-list" role="region" aria-label="转发消息列表" tabindex="0"></div>
     </dialog>
 
     <dialog id="image-lightbox-dialog" class="lightbox-dialog" aria-label="图片预览">
@@ -327,6 +387,6 @@
     <div id="context-menu" class="context-menu hidden" role="menu"></div>
     <div id="toast" class="toast" role="status"></div>
     <script type="importmap">{"imports":{"markdown-it/browser":"/vendor/markdown-it.js?v=15.0.3"}}</script>
-    <script type="module" src="/app.js?v=33"></script>
+    <script type="module" src="/app.js?v=37"></script>
   </body>
 </html>

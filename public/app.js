@@ -1,9 +1,11 @@
 import { appendMarkdown } from './markdown.js?v=2'
+import { setupQrLogin } from './qr-login.js?v=1'
 
 const state = {
   accounts: [],
   accountGeneration: 0,
   detailRefresh: null,
+  announcements: null,
   memberRemovals: new Set(),
   conversations: [],
   selectedId: null,
@@ -280,45 +282,134 @@ function renderForwardAttachment(container, attachment, downloadContext) {
   container.append(item)
 }
 
-function renderForwardNode(container, node, depth = 0, downloadContext) {
-  const item = document.createElement('div')
-  item.className = `forward-node ${depth ? 'nested' : ''}`
-  const sender = document.createElement('strong')
+function appendForwardText(container, text) {
+  let start = 0
+  for (const match of text.matchAll(/https?:\/\/[^\s<>"'，。！？、；]+/gi)) {
+    const url = safeMediaUrl(match[0])
+    if (!url) continue
+    const link = document.createElement('a')
+    link.href = url
+    link.target = '_blank'
+    link.rel = 'noopener noreferrer'
+    link.textContent = match[0]
+    container.append(text.slice(start, match.index), link)
+    start = match.index + match[0].length
+  }
+  container.append(text.slice(start))
+}
+
+function renderForwardNode(container, node, downloadContext, nested = false) {
+  const item = document.createElement('article')
+  item.className = nested ? 'forward-node nested' : 'forward-node'
+  const avatar = document.createElement('span')
+  avatar.className = 'message-avatar'
+  avatar.setAttribute('aria-hidden', 'true')
+  const sender = document.createElement('div')
   sender.className = 'forward-sender'
-  sender.textContent = node.senderName || '未知发送者'
-  item.append(sender)
+  sender.textContent = node.senderName || '匿名消息'
+  renderAvatar(avatar, sender.textContent)
+  let hue = 0
+  for (const character of sender.textContent) hue = (hue * 31 + character.codePointAt(0)) % 360
+  avatar.style.backgroundColor = `hsl(${hue} 40% 40%)`
+  const bubble = document.createElement('div')
+  bubble.className = 'forward-bubble'
   if (node.content) {
     const content = document.createElement('div')
     content.className = 'forward-content'
-    content.textContent = node.content
-    item.append(content)
+    appendForwardText(content, node.content)
+    bubble.append(content)
   }
-  if (node.attachments?.length) {
-    const attachments = document.createElement('div')
-    attachments.className = 'forward-attachments'
-    for (const attachment of node.attachments) renderForwardAttachment(attachments, attachment, downloadContext)
-    item.append(attachments)
-  }
+  for (const attachment of node.attachments || []) renderForwardAttachment(bubble, attachment, downloadContext)
   if (node.children?.length) {
-    const children = document.createElement('div')
-    children.className = 'forward-children'
-    for (const child of node.children) renderForwardNode(children, child, depth + 1, downloadContext)
-    item.append(children)
+    const label = document.createElement('div')
+    label.className = 'forward-child-label'
+    label.textContent = `转发的聊天记录 · ${node.children.length} 条`
+    bubble.append(label)
   }
+  if (!bubble.hasChildNodes()) bubble.textContent = '[空消息]'
+  item.append(avatar, sender, bubble)
   container.append(item)
+  for (const child of node.children || []) renderForwardNode(container, child, downloadContext, true)
+}
+
+function setForwardExpanded(expanded) {
+  elements.forwardDialog.classList.toggle('expanded', expanded)
+  elements.expandForward.title = expanded ? '还原' : '最大化'
+  elements.expandForward.setAttribute('aria-label', elements.expandForward.title)
+}
+
+function closeForward() {
+  if (!elements.forwardDialog.dataset.messageId) return
+  elements.imageLightboxDialog.close()
+  elements.forwardDialog.close()
+  delete elements.forwardDialog.dataset.messageId
+  elements.forwardList.replaceChildren()
+  elements.forwardDialogTitle.textContent = ''
+  setForwardExpanded(false)
+  pruneAudioPlayers()
+}
+
+elements.closeForward.addEventListener('click', closeForward)
+elements.expandForward.addEventListener('click', () => setForwardExpanded(!elements.forwardDialog.classList.contains('expanded')))
+elements.forwardDialog.addEventListener('click', (event) => {
+  if (event.target === elements.forwardDialog) closeForward()
+})
+elements.forwardDialog.addEventListener('close', () => {
+  if (!elements.forwardDialog.open) closeForward()
+})
+
+function showForward(title, nodes, context) {
+  const { message } = context
+  elements.forwardDialog.dataset.messageId = message.id
+  elements.forwardDialogTitle.textContent = title
+  const time = document.createElement('time')
+  time.className = 'date-divider'
+  time.title = '转发消息接收时间'
+  time.textContent = new Date(message.timestamp).toLocaleString('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  })
+  elements.forwardList.replaceChildren(time)
+  for (const node of nodes) renderForwardNode(elements.forwardList, node, context)
+  elements.forwardDialog.showModal()
+  elements.forwardList.scrollTop = 0
+}
+
+// 弹窗按需创建媒体控件，先为转发内的音视频预留与服务端一致的下载序号。
+function reserveForwardMedia(nodes, context) {
+  for (const node of nodes) {
+    for (const attachment of node.attachments || []) {
+      if (attachment.kind === 'audio') context.audioIndex++
+      if (attachment.kind === 'video') context.videoIndex++
+    }
+    if (node.children) reserveForwardMedia(node.children, context)
+  }
 }
 
 function renderForwardMessage(container, part, downloadContext) {
-  const card = document.createElement('section')
+  const nodes = part.nodes || []
+  const start = { ...downloadContext }
+  reserveForwardMedia(nodes, downloadContext)
+  const card = document.createElement('button')
+  card.type = 'button'
   card.className = 'forward-card'
-  const title = document.createElement('header')
+  card.setAttribute('aria-haspopup', 'dialog')
+  const title = document.createElement('strong')
   title.className = 'forward-title'
-  title.textContent = part.title || '合并消息'
+  title.textContent = part.title || '转发的聊天记录'
   card.append(title)
-  const nodes = document.createElement('div')
-  nodes.className = 'forward-nodes'
-  for (const node of part.nodes || []) renderForwardNode(nodes, node, 0, downloadContext)
-  card.append(nodes)
+  for (const node of nodes.slice(0, 4)) {
+    const line = document.createElement('span')
+    line.className = 'forward-preview'
+    const summary = node.content?.trim() || node.attachments?.map((item) => `[${item.rawType || '附件'}]`).join('') ||
+      (node.children?.length ? '[聊天记录]' : '[空消息]')
+    line.textContent = `${node.senderName || '匿名消息'}：${summary.slice(0, 120)}`
+    card.append(line)
+  }
+  const count = document.createElement('span')
+  count.className = 'forward-count'
+  count.textContent = `查看${nodes.length}条转发消息`
+  card.append(count)
+  card.addEventListener('click', () => showForward(title.textContent, nodes, { ...start }))
   container.append(card)
 }
 
@@ -1073,6 +1164,7 @@ function renderAccounts() {
 }
 
 function applyAccountSnapshot(snapshot) {
+  closeForward()
   state.accountGeneration += 1
   state.detailRefresh = null
   closeMessageData()
@@ -1340,6 +1432,8 @@ async function locateReferencedMessage(message, preview) {
 }
 
 function renderMessages(options = {}) {
+  const forwardId = elements.forwardDialog.dataset.messageId
+  if (forwardId && !state.messages.some((message) => message.id === forwardId && message.status !== 'recalled')) closeForward()
   const loadToken = state.messageLoadToken
   const referenceIndexes = messageReferenceIndexes()
   const previousScrollTop = options.previousScrollTop ?? elements.messageList.scrollTop
@@ -1547,11 +1641,13 @@ function getMessageBadges(message) {
 
 function renderSelectedConversation() {
   const conversation = state.conversations.find((item) => item.id === state.selectedId)
+  if (state.announcements && state.announcements.conversationId !== conversation?.id) closeAnnouncements()
   const hasConversation = Boolean(conversation)
   elements.emptyState.classList.toggle('hidden', hasConversation)
   elements.chatView.classList.toggle('hidden', !hasConversation)
   syncDetailPanel()
   if (!conversation) {
+    closeForward()
     stopAllAudioPlayers()
     elements.imageLightboxDialog.close()
     elements.messageList.replaceChildren()
@@ -1622,6 +1718,7 @@ async function loadConversations() {
 }
 
 async function selectConversation(id) {
+  closeForward()
   closeMessageData()
   elements.imageLightboxDialog.close()
   stopAllAudioPlayers()
@@ -1745,6 +1842,8 @@ elements.mobileBackButton.addEventListener('click', () => {
 })
 
 window.addEventListener('popstate', (event) => {
+  closeForward()
+  closeAnnouncements()
   document.body.classList.toggle('mobile-chat-open', Boolean(event.state?.mobileChatOpen && state.selectedId && phoneLayout.matches))
   setMobileDetailOpen(Boolean(event.state?.mobileDetailOpen && state.selectedId && overlayDetails.matches))
   closeContextMenu()
@@ -1758,23 +1857,36 @@ function showToast(message, isError = false) {
   showToast.timer = setTimeout(() => { elements.toast.className = 'toast' }, 2800)
 }
 
-async function openSettings(mode = 'edit') {
+const selectLoginMethod = setupQrLogin(elements, {
+  onSaved: applyAccountSnapshot,
+  onConnected(status) {
+    state.status = status
+    renderStatus()
+    renderAccounts()
+  },
+  showToast,
+})
+
+async function openSettings(mode = 'edit', qr = false) {
   try {
     const config = mode === 'new'
-      ? { accountId: null, name: '', appid: '', sandbox: false, secretConfigured: false }
+      ? { accountId: null, name: '', appid: '', secretConfigured: false }
       : await api('/api/config')
-    if (mode === 'edit' && !config.accountId) return openSettings('new')
+    if (mode === 'edit' && !config.accountId) return openSettings('new', qr)
     elements.settingsTitle.textContent = mode === 'new' ? '添加 Bot 账号' : '编辑 Bot 账号'
     elements.accountIdInput.value = config.accountId || ''
     elements.accountNameInput.value = config.name || ''
     elements.appidInput.value = config.appid
     elements.secretInput.value = ''
-    elements.sandboxInput.checked = config.sandbox
     elements.secretInput.required = !config.secretConfigured
     elements.secretHint.textContent = config.secretConfigured ? '已保存 Secret；留空可保持不变。' : '尚未配置 Secret。'
     elements.deleteAccount.classList.toggle('hidden', mode === 'new')
     elements.settingsError.textContent = ''
+    elements.qrHint.textContent = config.accountId
+      ? `请选择 AppID 为 ${config.appid} 的机器人。授权后将更新凭据并重新连接。`
+      : '授权后自动保存并连接机器人。已有账号将保留原名称和聊天记录。'
     elements.settingsDialog.showModal()
+    selectLoginMethod(qr)
   } catch (error) {
     showToast(error.message, true)
   }
@@ -1782,6 +1894,7 @@ async function openSettings(mode = 'edit') {
 
 elements.settingsButton.addEventListener('click', () => openSettings('edit'))
 elements.emptySettingsButton.addEventListener('click', () => openSettings('edit'))
+elements.emptyQrButton.addEventListener('click', () => openSettings('new', true))
 elements.addAccountButton.addEventListener('click', () => openSettings('new'))
 elements.closeSettings.addEventListener('click', () => elements.settingsDialog.close())
 elements.cancelSettings.addEventListener('click', () => elements.settingsDialog.close())
@@ -1791,6 +1904,7 @@ elements.settingsDialog.addEventListener('click', (event) => {
 
 elements.settingsForm.addEventListener('submit', async (event) => {
   event.preventDefault()
+  if (elements.manualSettings.disabled) return
   elements.settingsError.textContent = ''
   try {
     await api('/api/config', {
@@ -1800,7 +1914,6 @@ elements.settingsForm.addEventListener('submit', async (event) => {
         name: elements.accountNameInput.value,
         appid: elements.appidInput.value,
         secret: elements.secretInput.value,
-        sandbox: elements.sandboxInput.checked,
       }),
     })
     elements.settingsDialog.close()
@@ -1885,12 +1998,113 @@ elements.accountSelect.addEventListener('change', async () => {
 
 function renderDetailRefreshButton() {
   const conversation = state.conversations.find((item) => item.id === state.selectedId)
+  elements.openAnnouncements.classList.toggle('hidden', conversation?.type !== 'group')
+  elements.openAnnouncements.disabled = state.status.state !== 'connected'
+  if (state.announcements && (elements.openAnnouncements.disabled || state.announcements.accountId !== state.status.account?.id)) {
+    closeAnnouncements()
+  }
   elements.refreshBotState.classList.toggle('hidden', !conversation)
   const busy = state.detailRefresh?.conversationId === conversation?.id
   elements.refreshBotState.disabled = state.status.state !== 'connected' || Boolean(state.detailRefresh)
   elements.refreshBotState.textContent = busy ? '刷新中…' : conversation?.type === 'private'
     ? (conversation.userProfile ? '刷新资料' : '获取资料') : '刷新状态'
 }
+
+function renderAnnouncement(item) {
+  const article = document.createElement('article')
+  const header = document.createElement('header')
+  const instruction = item.type === 'instruction'
+  if (instruction || item.pinned) {
+    const badge = document.createElement('span')
+    badge.textContent = instruction ? '入群须知' : '置顶'
+    header.append(badge)
+  }
+  const publisher = document.createElement('strong')
+  publisher.textContent = item.publisherName || item.publisherOpenid || '未知发布者'
+  header.append(publisher)
+  article.append(header)
+  if (item.content) {
+    const content = document.createElement('p')
+    content.textContent = item.content
+    article.append(content)
+  }
+  if (item.images.length) {
+    const images = document.createElement('div')
+    images.className = 'announcement-images'
+    for (const url of item.images) {
+      renderMessagePart(images, { type: 'image', url, name: '群公告图片' })
+    }
+    article.append(images)
+  }
+  const footer = document.createElement('footer')
+  footer.textContent = formatDateTime(item.publishTime)
+  if (!instruction && Number.isInteger(item.readCount)) footer.append(` · ${item.readCount} 人已读`)
+  article.append(footer)
+  return article
+}
+
+async function loadAnnouncements(cursors) {
+  const session = state.announcements
+  if (!session || session.loading) return
+  session.loading = true
+  const { signal } = session.controller
+  const params = new URLSearchParams({ accountId: session.accountId })
+  const cursor = cursors.at(-1)
+  if (cursor) params.set('cursor', cursor)
+  elements.refreshAnnouncements.disabled = elements.announcementsPrev.disabled = elements.announcementsNext.disabled = true
+  elements.announcementsStatus.textContent = '正在加载群公告…'
+  try {
+    const page = await api(`/api/conversations/${encodeURIComponent(session.conversationId)}/announcements?${params}`, { signal })
+    if (signal.aborted || !elements.announcementsDialog.open) return
+    elements.announcementsList.replaceChildren(...page.announcements.map(renderAnnouncement))
+    elements.announcementsList.scrollTop = 0
+    session.cursors = cursors
+    session.nextCursor = page.nextCursor
+    elements.announcementsStatus.textContent = page.announcements.length ? '' : '暂无群公告'
+    elements.announcementsPage.textContent = `第 ${cursors.length} 页`
+    elements.announcementsPages.classList.toggle('hidden', cursors.length === 1 && !session.nextCursor)
+  } catch (error) {
+    if (!signal.aborted) elements.announcementsStatus.textContent = `加载失败，${error.message}`
+  } finally {
+    if (!signal.aborted) {
+      session.loading = false
+      elements.refreshAnnouncements.disabled = false
+      elements.announcementsPrev.disabled = session.cursors.length <= 1
+      elements.announcementsNext.disabled = !session.nextCursor
+    }
+  }
+}
+
+function closeAnnouncements() {
+  if (!state.announcements) return
+  state.announcements.controller.abort()
+  state.announcements = null
+  elements.imageLightboxDialog.close()
+  elements.announcementsDialog.close()
+  elements.announcementsList.replaceChildren()
+  elements.announcementsPages.classList.add('hidden')
+  elements.announcementsGroup.textContent = elements.announcementsStatus.textContent = ''
+}
+
+elements.openAnnouncements.addEventListener('click', () => {
+  const conversation = state.conversations.find((item) => item.id === state.selectedId)
+  const accountId = state.status.account?.id
+  if (conversation?.type !== 'group' || !accountId || state.announcements) return
+  state.announcements = { conversationId: conversation.id, accountId, cursors: [''], controller: new AbortController() }
+  elements.announcementsGroup.textContent = conversation.title
+  elements.announcementsDialog.showModal()
+  loadAnnouncements([''])
+})
+elements.closeAnnouncements.addEventListener('click', closeAnnouncements)
+elements.announcementsDialog.addEventListener('click', (event) => {
+  if (event.target === elements.announcementsDialog) closeAnnouncements()
+})
+elements.announcementsDialog.addEventListener('close', () => {
+  if (!elements.announcementsDialog.open) closeAnnouncements()
+})
+elements.refreshAnnouncements.addEventListener('click', () => loadAnnouncements(['']))
+elements.announcementsPrev.addEventListener('click', () => loadAnnouncements(state.announcements.cursors.slice(0, -1)))
+elements.announcementsNext.addEventListener('click', () => loadAnnouncements([...state.announcements.cursors, state.announcements.nextCursor]))
 
 elements.refreshBotState.addEventListener('click', async () => {
   const conversation = state.conversations.find((item) => item.id === state.selectedId)
@@ -2066,6 +2280,7 @@ document.addEventListener('pointerdown', (event) => {
 })
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
+    if (elements.announcementsDialog.open || elements.forwardDialog.open) return
     const menu = getOpenComposerMenu()
     if (menu) {
       event.preventDefault()
@@ -2114,7 +2329,7 @@ new ResizeObserver(() => {
   }
 }).observe(elements.composer)
 
-elements.messageList.addEventListener('click', (event) => {
+function openImageLightbox(event) {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
   const link = event.target.closest('a')
   const image = link?.querySelector('img')
@@ -2128,7 +2343,10 @@ elements.messageList.addEventListener('click', (event) => {
   elements.lightboxImage.src = imageUrl
   elements.lightboxOriginal.href = imageUrl
   elements.imageLightboxDialog.showModal()
-})
+}
+elements.messageList.addEventListener('click', openImageLightbox)
+elements.forwardList.addEventListener('click', openImageLightbox)
+elements.announcementsList.addEventListener('click', openImageLightbox)
 elements.closeLightbox.addEventListener('click', () => elements.imageLightboxDialog.close())
 elements.lightboxZoom.addEventListener('click', () => {
   const zoomed = elements.imageLightboxDialog.classList.toggle('zoomed')

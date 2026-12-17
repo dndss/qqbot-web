@@ -9,7 +9,7 @@ export async function createReferenceFixture() {
   const directory = await mkdtemp(join(tmpdir(), 'web-qq-reference-'))
   const store = new JsonStore(directory)
   await store.initialize()
-  const account = await store.saveAccount({ appid: 'test', secret: 'test-only', name: 'Test Bot', sandbox: true })
+  const account = await store.saveAccount({ appid: 'test', secret: 'test-only', name: 'Test Bot' })
   const timestamp = Date.UTC(2026, 9, 10, 8)
   const conversation: Conversation = {
     id: 'group:fixture',
