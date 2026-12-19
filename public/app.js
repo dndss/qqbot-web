@@ -1,4 +1,5 @@
 import { appendMarkdown } from './markdown.js?v=2'
+import { createMessageImages } from './image-delivery.js?v=1'
 import { setupQrLogin } from './qr-login.js?v=1'
 
 const startup = document.getElementById('startup')
@@ -242,6 +243,15 @@ function mediaFallback(label) {
   return fallback
 }
 
+const messageImages = createMessageImages({ api, safeMediaUrl, mediaFallback, missingImages: state.missingImages })
+
+function invalidateMessageImages(messageId) {
+  if (messageImages.invalidate(messageId)) {
+    elements.imageLightboxDialog.close()
+    closeForward()
+  }
+}
+
 function renderForwardAttachment(container, attachment, downloadContext) {
   const item = document.createElement('div')
   item.className = 'forward-attachment'
@@ -251,6 +261,9 @@ function renderForwardAttachment(container, attachment, downloadContext) {
       url: attachment.url,
       localUrl: attachment.localUrl,
       name: attachment.name,
+      width: attachment.width,
+      height: attachment.height,
+      imageInfo: attachment.imageInfo,
     }, downloadContext)
   } else {
     renderMessagePart(item, {
@@ -366,10 +379,11 @@ function showForward(title, nodes, context) {
   elements.forwardList.scrollTop = 0
 }
 
-// 弹窗按需创建媒体控件，先为转发内的音视频预留与服务端一致的下载序号。
+// 弹窗按需创建媒体控件，先按服务端的遍历顺序为每类附件预留序号。
 function reserveForwardMedia(nodes, context) {
   for (const node of nodes) {
     for (const attachment of node.attachments || []) {
+      if (attachment.kind === 'image') context.imageIndex++
       if (attachment.kind === 'audio') context.audioIndex++
       if (attachment.kind === 'video') context.videoIndex++
     }
@@ -415,40 +429,7 @@ function renderMessagePart(container, part, downloadContext) {
       appendMarkdown(container, String(part.text || ''), { onCommand: insertMarkdownCommand })
       break
     case 'image': {
-      const cacheMissing = state.missingImages.has(part.localUrl)
-      const localUrl = cacheMissing ? null : safeMediaUrl(part.localUrl)
-      const remoteUrl = state.missingImages.has(part.url) ? null : safeMediaUrl(part.url)
-      const initialUrl = localUrl || remoteUrl
-      if (!initialUrl) {
-        container.append(mediaFallback(cacheMissing ? '[本地图片已失效]' : '[图片地址无效]'))
-        break
-      }
-      const link = document.createElement('a')
-      link.className = 'message-image-link'
-      link.href = initialUrl
-      link.target = '_blank'
-      link.rel = 'noopener noreferrer'
-      const image = document.createElement('img')
-      image.className = 'message-image'
-      image.src = initialUrl
-      image.alt = part.description || part.name || '消息图片'
-      if (part.description) image.title = part.description
-      image.loading = 'lazy'
-      image.decoding = 'async'
-      image.referrerPolicy = 'no-referrer'
-      let triedRemote = !localUrl || localUrl === remoteUrl
-      image.addEventListener('error', () => {
-        if (image.isConnected && localUrl && image.src === localUrl) state.missingImages.add(part.localUrl)
-        if (!triedRemote && remoteUrl) {
-          triedRemote = true
-          image.src = remoteUrl
-          link.href = remoteUrl
-          return
-        }
-        link.replaceWith(mediaFallback('[图片加载失败]'))
-      })
-      link.append(image)
-      container.append(link)
+      messageImages.render(container, part, downloadContext)
       break
     }
     case 'face': {
@@ -550,7 +531,7 @@ function renderMessageContent(container, message) {
     return
   }
   container.classList.add('has-rich-content')
-  const downloadContext = { message, accountId: state.status.account?.id, videoIndex: 0, audioIndex: 0 }
+  const downloadContext = { message, accountId: state.status.account?.id, imageIndex: 0, videoIndex: 0, audioIndex: 0 }
   let textParts = []
   const flushText = () => {
     if (!textParts.length) return
@@ -999,6 +980,8 @@ async function recallFromMenu(message) {
     method: 'DELETE',
   })
   state.uploadMessages.get(updated.conversationId)?.delete(updated.id)
+  if (updated.conversationId !== state.selectedId) return
+  invalidateMessageImages(updated.id)
   const index = state.messages.findIndex((item) => item.id === updated.id)
   if (index >= 0) state.messages[index] = updated
   await loadConversations()
@@ -1184,6 +1167,7 @@ function applyAccountSnapshot(snapshot) {
   state.selectedId = null
   state.messages = []
   state.missingImages.clear()
+  messageImages.clear()
   state.messagesHasMore = false
   state.messagesCursor = null
   state.loadingOlderMessages = false
@@ -1376,8 +1360,7 @@ async function locateReferencedMessage(message, preview) {
     if (!isCurrent()) return
     // 失效正在进行的旧分页请求，防止它覆盖定位后更新的历史游标。
     state.messageLoadToken += 1
-    const existingIds = new Set(state.messages.map((item) => item.id))
-    state.messages = [...page.messages.filter((item) => !existingIds.has(item.id)), ...state.messages]
+    state.messages = [...uniqueHistoryPage(page.messages, state.messages), ...state.messages]
     applyMessagePageInfo(page)
     state.loadingOlderMessages = false
     state.highlightedMessageId = page.messageId
@@ -1473,8 +1456,19 @@ function conversationUploadMessages(conversationId) {
   return messages
 }
 
+// 旧日分区中可能有重复的消息行。每个消息 ID 只渲染一份，避免两行争用同一个图片节点。
+function uniqueHistoryPage(messages, loaded = []) {
+  const existing = new Set(loaded.map(message => message.id))
+  const page = new Map()
+  for (const message of messages) {
+    if (existing.has(message.id)) continue
+    if (!page.has(message.id) || message.status === 'recalled') page.set(message.id, message)
+  }
+  return [...page.values()]
+}
+
 function mergeUploadMessages(conversationId, messages) {
-  const merged = [...messages]
+  const merged = uniqueHistoryPage(messages)
   const indexes = new Map(merged.map((message, index) => [message.id, index]))
   for (const uploadMessage of state.uploadMessages.get(conversationId)?.values() || []) {
     const index = indexes.get(uploadMessage.id)
@@ -1667,6 +1661,7 @@ async function selectConversation(id) {
   state.selectedId = id
   state.messages = []
   state.missingImages.clear()
+  messageImages.clear()
   state.messagesHasMore = false
   state.messagesCursor = null
   state.loadingOlderMessages = false
@@ -1722,8 +1717,7 @@ async function loadOlderMessages() {
     if (state.selectedId !== conversationId || state.messageLoadToken !== loadToken) return
     const previousScrollTop = elements.messageList.scrollTop
     const previousScrollHeight = elements.messageList.scrollHeight
-    const existingIds = new Set(state.messages.map((message) => message.id))
-    state.messages = [...page.messages.filter((message) => !existingIds.has(message.id)), ...state.messages]
+    state.messages = [...uniqueHistoryPage(page.messages, state.messages), ...state.messages]
     applyMessagePageInfo(page)
     state.loadingOlderMessages = false
     renderMessages({ previousScrollTop, previousScrollHeight, preservePrepend: true, stickToBottom: false })
@@ -2450,6 +2444,7 @@ eventSource.addEventListener('message', async (event) => {
   const shouldFollowLatest = state.followLatestMessage || isMessageListNearBottom()
   if (selected && !state.messages.some((item) => item.id === message.id)) {
     state.messages.push(message)
+    messageImages.observe(message)
     if (message.direction === 'incoming' && !shouldFollowLatest && isChatVisible()) state.pendingLatestCount += 1
   }
   try {
@@ -2471,6 +2466,7 @@ eventSource.addEventListener('message-update', async (event) => {
   const updated = JSON.parse(event.data)
   state.uploadMessages.get(updated.conversationId)?.delete(updated.id)
   if (updated.conversationId === state.selectedId) {
+    invalidateMessageImages(updated.id)
     const index = state.messages.findIndex((item) => item.id === updated.id)
     if (index >= 0) state.messages[index] = updated
     else state.messages.push(updated)

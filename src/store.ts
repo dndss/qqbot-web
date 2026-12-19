@@ -5,6 +5,7 @@ import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { ConversationImageIndex, type ImageAlternative } from './image-alternatives.ts'
 import type {
   AccountRegistry,
   BotAccount,
@@ -20,6 +21,7 @@ const EMPTY_REGISTRY: AccountRegistry = { selectedAccountId: null, accounts: [] 
 const RECENT_INCOMING_LIMIT = 99
 const MAX_HISTORY_WARNINGS = 100
 const REFERENCE_DEPTH = 16
+const IMAGE_INDEX_LIMIT = 8
 type MessageLocation = { path: string; message: StoredMessage }
 type MessagePartition = { path: string; conversationId: string }
 type MessageIndexes = {
@@ -119,6 +121,7 @@ export class JsonStore {
   readonly legacyConfigPath: string
   #registry: AccountRegistry = structuredClone(EMPTY_REGISTRY)
   #recentIncoming = new Set<string>()
+  #imageIndexes = new Map<string, ConversationImageIndex>()
   #historyWarnings = new Set<string>()
   #diskQueue: Promise<void> = Promise.resolve()
 
@@ -166,6 +169,7 @@ export class JsonStore {
     }
     if (registryChanged) await this.#writeJson(this.accountsPath, this.#registry)
     this.#recentIncoming.clear()
+    this.#imageIndexes.clear()
   }
 
   getActiveAccount(): BotAccount | null {
@@ -258,6 +262,33 @@ export class JsonStore {
     return this.#withAccount(async (activeId) => {
       const files = await this.#messageFiles(activeId, conversationId)
       return (await this.#findMessages(files, [messageId])).get(messageId)?.message
+    }, undefined, accountId)
+  }
+
+  getImageAlternatives(
+    conversationId: string, messageId: string, index: number, accountId: string,
+  ): Promise<ImageAlternative[] | undefined> {
+    return this.#withAccount(async (activeId) => {
+      const files = await this.#messageFiles(activeId, conversationId)
+      if (!files.length) return
+      let images = this.#imageIndexes.get(conversationId)
+      if (!images) {
+        // 与写入共用磁盘队列。同一会话首批并发查询只扫描一次，按日逐行读取。
+        images = new ConversationImageIndex()
+        for (const { path } of files) {
+          for await (const message of this.#readMessageFile(path, conversationId)) images.add(path, message)
+        }
+      }
+      this.#imageIndexes.delete(conversationId)
+      this.#imageIndexes.set(conversationId, images)
+      if (this.#imageIndexes.size > IMAGE_INDEX_LIMIT) this.#imageIndexes.delete(this.#imageIndexes.keys().next().value!)
+
+      // URL 始终从当前会话仍存在的消息读取。只回读目标和候选所在的日期分区。
+      const partitions = new Map(files.map((file) => [file.path, file]))
+      return images.alternatives(messageId, index, async (path, id) => {
+        const file = partitions.get(path)
+        if (file) return (await this.#findMessages([file], [id])).get(id)?.message
+      })
     }, undefined, accountId)
   }
 
@@ -358,6 +389,7 @@ export class JsonStore {
 
       const path = join(directory, this.#messageDate(message.timestamp) + '.jsonl')
       await this.#appendMessage(path, message, id, conversations)
+      this.#imageIndexes.get(conversation.id)?.add(path, message)
       if (incoming) {
         this.#recentIncoming.add(key)
         if (this.#recentIncoming.size > RECENT_INCOMING_LIMIT) {
@@ -396,6 +428,7 @@ export class JsonStore {
       const updated = this.#mergeMessage(location.message, patch)
       const [latest] = updated.content === conversation.lastMessage ? [] : await this.#readLatest(files, 1)
       await this.#rewriteMessages(location.path, new Map([[messageId, updated]]))
+      this.#imageIndexes.delete(conversationId)
       if (latest?.message.id === messageId && conversation.lastMessage !== updated.content) {
         conversation.lastMessage = updated.content
         await this.#writeJson(this.#conversationsPath(id), conversations)
@@ -426,6 +459,7 @@ export class JsonStore {
         replacements.set(location.path, messages)
         changed.push(updated)
       }
+      if (replacements.size) this.#imageIndexes.delete(conversationId)
       for (const [path, messages] of replacements) await this.#rewriteMessages(path, messages)
       return changed
     }, [], accountId)
@@ -451,7 +485,10 @@ export class JsonStore {
 
   async #saveRegistry(registry: AccountRegistry): Promise<void> {
     await this.#writeJson(this.accountsPath, registry)
-    if (registry.selectedAccountId !== this.#registry.selectedAccountId) this.#recentIncoming.clear()
+    if (registry.selectedAccountId !== this.#registry.selectedAccountId) {
+      this.#recentIncoming.clear()
+      this.#imageIndexes.clear()
+    }
     this.#registry = registry
   }
 

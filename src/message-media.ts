@@ -1,3 +1,4 @@
+import type { QQImageInfo } from 'qq-official-bot'
 import type { MessagePart } from './types.ts'
 
 export function messageElementUrl(data: Record<string, unknown>): string | undefined {
@@ -12,6 +13,19 @@ export function messageElementUrl(data: Record<string, unknown>): string | undef
     return ['http:', 'https:'].includes(url.protocol) ? url.href : undefined
   } catch {
     return undefined
+  }
+}
+
+/** 保留 SDK 提供的尺寸，不为获取尺寸下载图片。内联文本的属性是字符串，不能标为正式附件。 */
+export function imageMetadata(data: Record<string, unknown>) {
+  const info = data.imageInfo && typeof data.imageInfo === 'object' && !Array.isArray(data.imageInfo)
+    ? data.imageInfo as QQImageInfo : undefined
+  const width = Number(data.width)
+  const height = Number(data.height)
+  return {
+    ...(info ? { imageInfo: info } : {}),
+    ...(Number.isSafeInteger(width) && width > 0 ? { width } : {}),
+    ...(Number.isSafeInteger(height) && height > 0 ? { height } : {}),
   }
 }
 

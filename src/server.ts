@@ -5,8 +5,9 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { Bot, type Message, ReceiverMode, segment } from 'qq-official-bot'
 import { MediaCache } from './media-cache.ts'
+import { enrichPageImages } from './image-alternatives.ts'
 import { handleMediaRequest } from './media-download.ts'
-import { messageElementUrl, normalizeMediaPart } from './message-media.ts'
+import { imageMetadata, messageElementUrl, normalizeMediaPart } from './message-media.ts'
 import { QrLoginError, waitForQrLogin } from './qr-login.ts'
 import {
   cacheForwardImages,
@@ -26,7 +27,14 @@ const store = new JsonStore(dataDirectory)
 const mediaCache = new MediaCache(dataDirectory)
 const sseClients = new Set<ServerResponse>()
 
-async function loadServerConfig(): Promise<{ host: string; port: number }> {
+interface ServerConfig {
+  host: string
+  port: number
+  imageDelivery: 'direct' | 'cache'
+  saveOutgoingImages: boolean
+}
+
+async function loadServerConfig(): Promise<ServerConfig> {
   let fileConfig: Record<string, unknown> = {}
   try {
     const parsed: unknown = JSON.parse(await readFile(join(applicationDirectory, 'server.config.json'), 'utf8'))
@@ -44,10 +52,16 @@ async function loadServerConfig(): Promise<{ host: string; port: number }> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('WEB_QQ_PORT 或 server.config.json 中的 port 必须是 1 到 65535 之间的整数')
   }
-  return { host, port }
+  const imageDelivery = process.env.WEB_QQ_IMAGE_DELIVERY?.trim() || (fileConfig.imageDelivery ?? 'direct')
+  if (imageDelivery !== 'direct' && imageDelivery !== 'cache') {
+    throw new Error('WEB_QQ_IMAGE_DELIVERY 或 server.config.json 中的 imageDelivery 必须是 direct 或 cache')
+  }
+  const { saveOutgoingImages = true } = fileConfig
+  if (typeof saveOutgoingImages !== 'boolean') throw new Error('server.config.json 中的 saveOutgoingImages 必须是布尔值')
+  return { host, port, imageDelivery, saveOutgoingImages }
 }
 
-const { host, port } = await loadServerConfig()
+const { host, port, imageDelivery, saveOutgoingImages } = await loadServerConfig()
 
 let bot: Bot | null = null
 let botAppid = ''
@@ -131,15 +145,17 @@ async function normalizeMessagePart(
     }
     case 'image': {
       const url = messageElementUrl(data)
-      if (!url) return { type: 'unsupported', label: '[无法读取的图片]' }
-      const localUrl = await mediaCache.cacheImage(accountId, url)
+      const metadata = imageMetadata(data)
+      const localUrl = imageDelivery === 'cache' && url ? await mediaCache.cacheImage(accountId, url) : undefined
       const name = typeof data.name === 'string' ? data.name : undefined
       const description = typeof data.description === 'string' && data.description.trim()
         ? data.description.trim()
         : undefined
       return {
         type: 'image',
-        url,
+        ...(url ? { url } : {}),
+        ...metadata,
+        imageOrigin: metadata.imageInfo ? 'attachment' : 'inline',
         ...(localUrl ? { localUrl } : {}),
         ...(name ? { name } : {}),
         ...(description ? { description } : {}),
@@ -170,7 +186,8 @@ async function normalizeMessagePart(
     case 'forward':
       {
         const forward = normalizeForwardData(data)
-        return forward ? cacheForwardImages(forward, accountId, mediaCache) : { type: 'unsupported', label: '[合并转发消息]' }
+        if (!forward) return { type: 'unsupported', label: '[合并转发消息]' }
+        return imageDelivery === 'cache' ? cacheForwardImages(forward, accountId, mediaCache) : forward
       }
     default:
       return type ? { type: 'unsupported', label: `[${type} 消息]` } : undefined
@@ -252,10 +269,13 @@ async function prepareConversationMessages(
     await store.updateMessages(conversationId, upgrades, accountId)
     page = await store.listMessagesPage(conversationId, limit, before, through, accountId)
   }
+  enrichPageImages(page.messages)
   const missingImages = await mediaCache.missingMessageImages(accountId, page.messages, publicDirectory)
   if (missingImages.length) page.missingImages = missingImages
   if (store.getActiveAccount()?.id !== accountId) throw new Error('Bot 账号已切换，请重新操作')
-  scheduleForwardImageCache(conversationId, accountId, !before && !through && limit === 200 ? page.messages : undefined)
+  if (imageDelivery === 'cache') {
+    scheduleForwardImageCache(conversationId, accountId, !before && !through && limit === 200 ? page.messages : undefined)
+  }
   return page
 }
 
@@ -664,8 +684,9 @@ async function sendMessage(
       break
   }
 
-  const localUrl = input.media?.type === 'image' && input.media.local && accountId
-    ? await mediaCache.storeLocalImage(accountId, input.media.source)
+  const localImage = input.media?.type === 'image' && input.media.local ? input.media : undefined
+  const localUrl = localImage && saveOutgoingImages && accountId
+    ? await mediaCache.storeLocalImage(accountId, localImage.source)
     : undefined
   const mediaLabel = input.media
     ? `[${mediaUploadLimits[input.media.type].label}${input.media.name ? `：${input.media.name}` : ''}]`
@@ -674,8 +695,9 @@ async function sendMessage(
     ...(input.content ? [{ type: input.type === 'markdown' ? 'markdown' as const : 'text' as const, text: input.content }] : []),
     ...(input.media ? [{
       type: input.media.type,
-      ...(input.media.source.startsWith('http') ? { url: input.media.source } : {}),
+      ...(!input.media.local && input.media.source.startsWith('http') ? { url: input.media.source } : {}),
       ...(localUrl ? { localUrl } : {}),
+      ...(localImage && !saveOutgoingImages ? { localCopyDisabled: true } : {}),
       ...(input.media.name ? { name: input.media.name } : {}),
     } as MessagePart] : []),
   ]
@@ -1110,6 +1132,29 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
       return true
     }
     sendJson(response, 200, await getGroupAnnouncements(conversation, accountId, url.searchParams))
+    return true
+  }
+
+  const imageMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/images\/(\d+)\/alternatives$/)
+  if (imageMatch && request.method === 'GET') {
+    const accountId = url.searchParams.get('accountId')
+    const index = Number(imageMatch[3])
+    if (!accountId || url.searchParams.size !== 1 || !Number.isSafeInteger(index)) {
+      sendJson(response, 400, { error: '请提供图片位置和当前 Bot 账号 ID' })
+      return true
+    }
+    if (accountId !== store.getActiveAccount()?.id) {
+      sendJson(response, 409, { error: 'Bot 账号已切换，请重新操作' })
+      return true
+    }
+    const conversationId = decodeURIComponent(imageMatch[1])
+    const messageId = decodeURIComponent(imageMatch[2])
+    const alternatives = await store.getImageAlternatives(conversationId, messageId, index, accountId).catch((error) => {
+      if (accountId === store.getActiveAccount()?.id) throw error
+    })
+    if (accountId !== store.getActiveAccount()?.id) sendJson(response, 409, { error: 'Bot 账号已切换，请重新操作' })
+    else if (!alternatives) sendJson(response, 404, { error: '图片不存在或已撤回' })
+    else sendJson(response, 200, { alternatives })
     return true
   }
 

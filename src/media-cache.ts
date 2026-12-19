@@ -148,7 +148,6 @@ export class MediaCache {
           throw error
         }
       }
-      await this.#trimCache(directory).catch(() => undefined)
       return this.#localUrl(accountId, filename)
     } catch {
       if (temporaryPath) await rename(temporaryPath, sourcePath).catch(() => undefined)
@@ -157,7 +156,7 @@ export class MediaCache {
   }
 
   mediaPath(accountId: string, filename: string): string | undefined {
-    if (!validAccountId(accountId) || !/^[a-f0-9]{64}\.(?:jpg|png|gif|webp)$/.test(filename)) return undefined
+    if (!validAccountId(accountId) || !/^(?:cache-)?[a-f0-9]{64}\.(?:jpg|png|gif|webp)$/.test(filename)) return undefined
     return join(this.dataDirectory, 'bots', accountId, 'media', filename)
   }
 
@@ -203,7 +202,7 @@ export class MediaCache {
   async #cacheImage(accountId: string, url: URL): Promise<string | undefined> {
     const directory = join(this.dataDirectory, 'bots', accountId, 'media')
     const hash = createHash('sha256').update(url.href).digest('hex')
-    const existing = await this.#findExisting(directory, hash)
+    const existing = await this.#findExisting(directory, 'cache-' + hash) ?? await this.#findExisting(directory, hash)
     if (existing) return this.#localUrl(accountId, existing)
 
     try {
@@ -226,7 +225,7 @@ export class MediaCache {
       if (!extension) return undefined
 
       await mkdir(directory, { recursive: true })
-      const filename = `${hash}${extension}`
+      const filename = `cache-${hash}${extension}`
       const path = join(directory, filename)
       const temporaryPath = `${path}.${randomUUID()}.tmp`
       await writeFile(temporaryPath, body, { mode: 0o600 })
@@ -275,9 +274,10 @@ export class MediaCache {
   }
 
   async #trimCache(directory: string): Promise<void> {
+    // 旧版图片与发送副本都使用裸哈希命名，只淘汰明确标记的新接收缓存。
     const entries = await readdir(directory, { withFileTypes: true })
     const files = await Promise.all(entries
-      .filter((entry) => entry.isFile() && /^[a-f0-9]{64}\.(?:jpg|png|gif|webp)$/.test(entry.name))
+      .filter((entry) => entry.isFile() && /^cache-[a-f0-9]{64}\.(?:jpg|png|gif|webp)$/.test(entry.name))
       .map(async (entry) => {
         const path = join(directory, entry.name)
         const details = await stat(path)

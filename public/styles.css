@@ -275,6 +275,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .message-reference { display: block; margin-bottom: 6px; padding: 5px 8px; border-left: 3px solid var(--accent); border-radius: 4px; color: var(--muted); background: var(--surface-soft); font-size: 12px; }
 .message-attachment, .message-media-fallback { display: inline-block; margin: 3px 2px; padding: 5px 9px; border-radius: 8px; color: var(--accent); background: var(--surface-selected); text-decoration: none; }
 .message-attachment:hover { text-decoration: underline; }
+.message-media-fallback .image-retry { margin-left: 8px; padding: 2px 4px; border: 0; color: inherit; background: none; font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .message-audio { display: flex; flex-direction: column; gap: 4px; width: min(300px, 62vw); max-width: 100%; margin: 4px 0; }
 .message-audio audio { display: block; width: 100%; min-width: 0; }
 .message-audio-actions { display: flex; gap: 6px; }

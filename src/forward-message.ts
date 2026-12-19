@@ -1,6 +1,6 @@
 import type { MediaCache } from './media-cache.ts'
 import type { ForwardAttachmentPart, ForwardMessagePart, ForwardNodePart } from './types.ts'
-import { messageElementUrl } from './message-media.ts'
+import { imageMetadata, messageElementUrl } from './message-media.ts'
 
 const MAX_CACHED_IMAGES_PER_FORWARD = 20
 
@@ -30,6 +30,7 @@ function normalizeAttachment(value: unknown): ForwardAttachmentPart | undefined 
     ? rawKind as ForwardAttachmentPart['kind']
     : 'file'
   const wavUrl = kind === 'audio' ? messageElementUrl({ url: attachment.voice_wav_url }) : undefined
+  const url = optionalString(attachment.url)
   return {
     index: optionalNumber(attachment.index) ?? 0,
     kind,
@@ -38,7 +39,8 @@ function normalizeAttachment(value: unknown): ForwardAttachmentPart | undefined 
     ...(optionalNumber(attachment.width) !== undefined ? { width: optionalNumber(attachment.width) } : {}),
     ...(optionalNumber(attachment.height) !== undefined ? { height: optionalNumber(attachment.height) } : {}),
     ...(optionalString(attachment.size_text) ? { sizeText: optionalString(attachment.size_text) } : {}),
-    ...(optionalString(attachment.url) ? { url: optionalString(attachment.url) } : {}),
+    ...(url ? { url } : {}),
+    ...(kind === 'image' ? imageMetadata(attachment) : {}),
     ...(wavUrl ? { wavUrl } : {}),
     ...(attachment.animated === true ? { animated: true } : {}),
   }

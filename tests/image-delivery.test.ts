@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, open, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { stripTypeScriptTypes } from 'node:module'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { basename, dirname, extname, join, resolve } from 'node:path'
+import { Readable } from 'node:stream'
+import { test, type TestContext } from 'node:test'
+import { runInNewContext } from 'node:vm'
+import { MessageEvent, parseImageUrl } from 'qq-official-bot'
+import { cacheForwardImages, normalizeForwardData, parseForwardText } from '../src/forward-message.ts'
+import { enrichPageImages } from '../src/image-alternatives.ts'
+import { imageMetadata, messageElementUrl } from '../src/message-media.ts'
+import { MediaCache } from '../src/media-cache.ts'
+import { JsonStore } from '../src/store.ts'
+import type { Conversation, MessagePart, StoredMessage } from '../src/types.ts'
+
+const conversation: Conversation = {
+  id: 'group:room', type: 'group', targetId: 'room', title: 'Room',
+  subtitle: 'Group', unread: 0, updatedAt: 0, lastMessage: '',
+}
+const source = await readFile(new URL('../src/server.ts', import.meta.url), 'utf8')
+const section = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)))
+
+// Synthetic SDK-compatible attachments. No QQ request or real credential is needed.
+function url(token: string, id = 1, app = 1407, spec = 0, size = 42): string {
+  const fileId = Buffer.from([8, id, 18, 20, ...Buffer.alloc(20, 3), 24, size, 32, app === 1407 ? 255 : 254, 10]).toString('base64url')
+  return `https://multimedia.nt.qq.com.cn/download?appid=${app}&fileid=${fileId}&spec=${spec}&rkey=${token}`
+}
+
+function image(url?: string): MessagePart {
+  return { type: 'image', url }
+}
+
+function record(id: string, parts: MessagePart[], timestamp = 1000): StoredMessage {
+  return {
+    id, conversationId: conversation.id, direction: 'incoming', senderId: 'user',
+    senderName: 'User', content: '[图片]', timestamp, status: 'received', parts,
+  }
+}
+
+async function fixture(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'qq-web-images-'))
+  t.after(() => {
+    assert.equal(dirname(resolve(dir)), resolve(tmpdir()))
+    assert.ok(basename(dir).startsWith('qq-web-images-'))
+    return rm(dir, { recursive: true, force: true })
+  })
+  const store = new JsonStore(dir)
+  await store.initialize()
+  const { id } = await store.saveAccount({ appid: 'image', secret: 'test', name: 'Image' })
+  return { dir, store, id }
+}
+
+test('default direct mode skips downloads and background caching, retains SDK metadata and old local copies', async t => {
+  const { dir, store, id } = await fixture(t)
+  const mediaCache = new MediaCache(dir)
+  const download = t.mock.method(mediaCache, 'cacheImage', async () => '/media/fake.png')
+  const context = {
+    store, mediaCache, normalizeForwardData, parseForwardText, cacheForwardImages, enrichPageImages,
+    imageMetadata, messageElementUrl, publicDirectory: dir, applicationDirectory: dir,
+    readFile, join, process: { env: {} }, imageDelivery: '',
+  }
+  const functions = section('async function loadServerConfig(', 'const { host, port, imageDelivery')
+    + section('async function normalizeMessagePart(', 'function messageSceneIndexes(')
+  const api = runInNewContext(stripTypeScriptTypes(functions)
+    + '\n({ loadServerConfig, normalizeMessageParts, prepareConversationMessages })', context)
+  context.imageDelivery = (await api.loadServerConfig()).imageDelivery
+  assert.equal(context.imageDelivery, 'direct')
+  const src = url('one')
+  const event = (payload: Record<string, unknown>) => MessageEvent.parse.call(
+    { removeAt() {}, logger: { info() {} } }, 'message.group', {
+      id: 'example', group_id: 'room', content: '', message_type: 0, timestamp: '2026-10-14T23:04:09+08:00',
+      author: { id: 'sender', username: 'Sender' }, ...payload,
+    })
+  const ordinary = event({ attachments: [{ content_type: 'image/jpeg', width: 320, height: 240, url: src }] })
+  const forward = event({
+    message_type: 102,
+    content: '[转发]\n=== 消息 1 ===\n[发送者] Alice\n[附件1] 类型:图片 尺寸:320x240 URL:' + src,
+  })
+  const parts = await api.normalizeMessageParts({ message: [...ordinary.message, ...forward.message,
+    { type: 'image', data: { url: src, imageInfo: 'spoof' } }] }, id)
+  for (const item of [parts[0], parts[1].nodes[0].attachments[0]]) {
+    assert.equal(item.width, 320)
+    assert.equal(item.height, 240)
+    assert.deepEqual(item.imageInfo, parseImageUrl(src))
+    assert.equal(item.localUrl, undefined)
+  }
+  assert.equal(parts[0].imageOrigin, 'attachment')
+  assert.notEqual(parts[2].imageOrigin, 'attachment')
+  const uploaded = join(dir, 'test.jpg')
+  await writeFile(uploaded, Buffer.from([255, 216, 255, 0]))
+  const localUrl = await mediaCache.storeLocalImage(id, uploaded)
+  assert.ok(localUrl)
+  assert.ok(mediaCache.mediaPath(id, 'cache-' + 'b'.repeat(64) + '.png'))
+  await store.addMessage(conversation, record('incoming', parts))
+  const oldForward = normalizeForwardData({ title: 'Old', nodes: [{ sender_name: 'A',
+    children: [{ sender_name: 'B', attachments: [{ type: 'image', url: src }] }] }] })!
+  const old = record('legacy', [{ type: 'image', url: src, localUrl }, oldForward])
+  await store.addMessage(conversation, old)
+  await store.addMessage(conversation, { ...record('withdrawn', [image(src)]), status: 'recalled' })
+  const page = await api.prepareConversationMessages(conversation.id, 200)
+  const hydrated = page.messages.find((m: StoredMessage) => m.id === old.id)
+  assert.deepEqual(hydrated.parts[0].imageInfo, parseImageUrl(src))
+  assert.deepEqual(hydrated.parts[1].nodes[0].children[0].attachments[0].imageInfo, parseImageUrl(src))
+  assert.equal(page.messages.find((m: StoredMessage) => m.id === 'withdrawn').parts[0].imageInfo, undefined)
+  assert.deepEqual((await store.getMessage(conversation.id, old.id))?.parts, old.parts)
+  assert.equal(page.missingImages, undefined)
+  assert.equal(download.mock.callCount(), 0)
+  await writeFile(join(dir, 'server.config.json'), JSON.stringify({ imageDelivery: 'cache' }))
+  context.imageDelivery = (await api.loadServerConfig()).imageDelivery
+  const cached = await api.normalizeMessageParts({ message: [...ordinary.message, ...forward.message] }, id)
+  assert.equal(cached[0].localUrl, '/media/fake.png')
+  assert.equal(cached[1].nodes[0].attachments[0].localUrl, '/media/fake.png')
+  assert.equal(download.mock.callCount(), 2)
+})
+
+test('the per-conversation index is lazy, preserves history and refreshes on new messages, edits and recalls', async t => {
+  const { store, id, dir } = await fixture(t)
+  const target = record('old', [image(url('old'))])
+  await store.addMessage(conversation, target)
+  await store.addMessage(conversation, record('older', [image(url('older'))], 3000))
+  await store.addMessage(conversation, record('latest', [image(url('new'))], 100_000_000))
+  await store.addMessage(conversation, record('copy', [image(url('copy', 2))], 4000))
+  const history = new JsonStore(dir)
+  await history.initialize()
+  const lookup = () => history.getImageAlternatives(conversation.id, target.id, 0, id)
+  const expected = [
+    { source: 'file', sourceMessageId: 'latest', url: url('new') },
+    { source: 'content', sourceMessageId: 'copy', url: url('copy', 2) },
+  ]
+  assert.deepEqual(await Promise.all([lookup(), lookup()]), [expected, expected])
+  await history.addMessage(conversation, record('newer', [image(url('newer', 3))], 5000))
+  assert.deepEqual((await lookup())?.[1], { source: 'content', sourceMessageId: 'newer', url: url('newer', 3) })
+  await history.updateMessage(conversation.id, 'latest', { status: 'recalled' })
+  assert.equal((await lookup())?.[0].sourceMessageId, 'older')
+  await history.updateMessages(conversation.id, [
+    { messageId: 'newer', patch: { status: 'recalled' } },
+    { messageId: 'older', patch: { parts: [image(url('old'))] } },
+  ])
+  assert.deepEqual(await lookup(), [expected[1]])
+  assert.deepEqual((await history.getMessage(conversation.id, target.id))?.parts, target.parts)
+  await history.updateMessage(conversation.id, target.id, { status: 'recalled' })
+  assert.equal(await lookup(), undefined)
+})
+
+test('saveOutgoingImages controls local copies and cleans temporary uploads on success and failure', async t => {
+  const { dir, store, id } = await fixture(t)
+  await store.addMessage(conversation, record('start', []))
+  const mediaCache = new MediaCache(dir)
+  let sequence = 0
+  let fail = false
+  const context = {
+    dataDirectory: dir, applicationDirectory: dir, process: { env: {} }, saveOutgoingImages: true,
+    store, mediaCache, handleMediaRequest: async () => false, publish() {}, connectionState: 'connected',
+    bot: { async sendGroupMessage() {
+      if (fail) throw new Error('failed upload')
+      return { id: 'out-' + ++sequence }
+    } },
+    segment: { image: (path: string) => path, text: (text: string) => text },
+    readFile, mkdir, open, unlink, extname, join, randomUUID, Buffer,
+  }
+  const functions = section('async function loadServerConfig(', 'const { host, port, imageDelivery')
+    + section('interface SendMessageInput', 'async function recallMessage(')
+    + section('function sendJson(', 'async function readJson(')
+    + section('async function handleApi(', 'const mimeTypes')
+  const api = runInNewContext(stripTypeScriptTypes(functions) + '\n({ handleApi, loadServerConfig })', context)
+  const upload = async () => {
+    const req = Object.assign(Readable.from([Buffer.from([255, 216, 255, 0])]), {
+      method: 'POST', headers: { 'content-type': 'image/jpeg' },
+    })
+    const res = { writeHead(status: number) { assert.equal(status, 201) }, end() {} }
+    const endpoint = new URL('http://localhost/api/conversations/group%3Aroom/messages?type=text&filename=image.jpg&content=test')
+    await api.handleApi(req, res, endpoint)
+    return (await store.getMessage(conversation.id, 'out-' + sequence))?.parts?.[1]
+  }
+  assert.equal((await api.loadServerConfig()).saveOutgoingImages, true)
+  await writeFile(join(dir, 'server.config.json'), JSON.stringify({ saveOutgoingImages: false }))
+  context.saveOutgoingImages = (await api.loadServerConfig()).saveOutgoingImages
+  assert.deepEqual(await upload(), { type: 'image', name: 'image.jpg', localCopyDisabled: true })
+  assert.deepEqual(await readdir(join(dir, 'tmp')), [])
+  await assert.rejects(readdir(join(dir, 'bots', id, 'media')), { code: 'ENOENT' })
+  fail = true
+  await assert.rejects(upload(), /failed upload/)
+  assert.deepEqual(await readdir(join(dir, 'tmp')), [])
+  fail = false
+  context.saveOutgoingImages = true
+  const sent = await upload()
+  assert.ok(sent?.type === 'image' && sent.localUrl?.startsWith('/media/' + id + '/'))
+  assert.deepEqual(await readdir(join(dir, 'tmp')), [])
+})
+
+test('nested attachments count placeholders, only siblings in the same message can supply a forwarded file link', async t => {
+  const { store, id } = await fixture(t)
+  const part = normalizeForwardData({ title: 'Mixed', nodes: [{
+    sender_name: 'A', attachments: [{ type: 'image' }, { type: 'video', url: url('video') }],
+    children: [{ sender_name: 'B', attachments: [{ type: 'image', url: url('target') }] }],
+  }, { sender_name: 'C', attachments: [{ type: 'image', url: url('other') }] }] })!
+  await store.addMessage(conversation, record('multi', [image(), part, image(url('different', 2))]))
+  await store.addMessage(conversation, record('single', [image(url('single'))]))
+  const lookup = (index: number) => store.getImageAlternatives(conversation.id, 'multi', index, id)
+  assert.deepEqual(await lookup(0), [])
+  assert.deepEqual(await lookup(1), [])
+  assert.deepEqual(await lookup(2), [
+    { source: 'file', sourceMessageId: 'multi', url: url('other') },
+    { source: 'content', sourceMessageId: 'multi', url: url('different', 2) },
+  ])
+  assert.equal((await lookup(3))?.[0].url, url('target'))
+  assert.equal((await lookup(4))?.[0].url, url('single'))
+  assert.equal(await lookup(5), undefined)
+  assert.deepEqual(await store.getImageAlternatives(conversation.id, 'single', 0, id),
+    [{ source: 'content', sourceMessageId: 'multi', url: url('different', 2) }])
+})
+
+test('rejects other accounts, conversations, specs, sizes, appids, malformed URLs and inline images', async t => {
+  const { store, id } = await fixture(t)
+  const original = record('old', [image(url('old'))])
+  await store.addMessage(conversation, original)
+  await store.addMessage(conversation, record('ineligible', [
+    image(url('other', 2, 1406)), image(url('other', 2, 1407, 1)), image(url('other', 2, 1407, 0, 43)),
+    image(url('other') + '&rkey=duplicate'), image(url('other').replace('multimedia.nt.qq.com.cn', 'example.org')),
+    { type: 'image', url: url('spoof'), imageOrigin: 'inline' },
+    { type: 'image', url: 'not-a-url', imageInfo: parseImageUrl(url('forged')) },
+  ]))
+  await store.addMessage(conversation, { ...record('bot', [image(url('sent'))]), direction: 'outgoing', status: 'sent' })
+  const other = { ...conversation, id: 'group:other', targetId: 'other' }
+  await store.addMessage(other, { ...record('other', [image(url('other'))]), conversationId: other.id })
+  const lookup = () => store.getImageAlternatives(conversation.id, 'old', 0, id)
+  assert.deepEqual(await lookup(), [])
+  const second = await store.saveAccount({ appid: 'second', secret: 'fixture', name: 'test' })
+  await store.addMessage(conversation, original)
+  await store.addMessage(conversation, record('same', [image(url('secret'))]))
+  await assert.rejects(lookup(), /账号已切换/)
+  assert.equal((await store.getImageAlternatives(conversation.id, 'old', 0, second.id))?.[0].url, url('secret'))
+  await store.selectAccount(id)
+  assert.deepEqual(await lookup(), [])
+})
+
+test('image endpoint only accepts a current account and stored message positions, never caches the response', async t => {
+  const { store, id } = await fixture(t)
+  await store.addMessage(conversation, record('id/1', [image(url('first'))]))
+  await store.addMessage(conversation, record('id/2', [image(url('second'))]))
+  const functions = section('function sendJson(', 'async function readJson(') + section('async function handleApi(', 'const mimeTypes')
+  const handler = runInNewContext(stripTypeScriptTypes(functions) + '\nhandleApi', { store, handleMediaRequest: async () => false })
+  const server = createServer((req, res) => handler(req, res, new URL(req.url!, 'http://localhost')))
+  await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok))
+  t.after(() => { server.close() })
+  const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/conversations/group%3Aroom/messages/id%2F1/images`
+  const get = (query: string, index = 0) => fetch(`${endpoint}/${index}/alternatives?${query}`)
+  const ok = await get('accountId=' + id)
+  assert.equal(ok.status, 200)
+  assert.equal(ok.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await ok.json(), { alternatives: [{ source: 'file', sourceMessageId: 'id/2', url: url('second') }] })
+  assert.equal((await get('')).status, 400)
+  assert.equal((await get('accountId=' + id + '&url=arbitrary')).status, 400)
+  assert.equal((await get('accountId=stale')).status, 409)
+  assert.equal((await get('accountId=' + id, 1)).status, 404)
+  await store.updateMessage(conversation.id, 'id/1', { status: 'recalled' })
+  assert.equal((await get('accountId=' + id)).status, 404)
+})

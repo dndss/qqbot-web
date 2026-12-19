@@ -1,4 +1,4 @@
-import type { ReferenceMessageData } from 'qq-official-bot'
+import type { QQImageInfo, ReferenceMessageData } from 'qq-official-bot'
 
 export type ConversationType = 'private' | 'group'
 export type SenderRole = 'owner' | 'admin'
@@ -10,6 +10,7 @@ export interface ForwardAttachmentPart {
   name?: string
   width?: number
   height?: number
+  imageInfo?: QQImageInfo
   sizeText?: string
   url?: string
   /** 官方提供的 WAV 音频副本地址，与原始 url 分开保存。 */
@@ -35,7 +36,18 @@ export interface ForwardMessagePart {
 export type MessagePart =
   | { type: 'text'; text: string }
   | { type: 'markdown'; text: string }
-  | { type: 'image'; url?: string; localUrl?: string; name?: string; description?: string }
+  | {
+      type: 'image'
+      url?: string
+      localUrl?: string
+      name?: string
+      description?: string
+      imageInfo?: QQImageInfo
+      width?: number
+      height?: number
+      imageOrigin?: 'attachment' | 'inline'
+      localCopyDisabled?: boolean
+    }
   | { type: 'face'; id: string; text?: string }
   | { type: 'at'; userId: string; name?: string }
   | { type: 'reply'; messageId: string }
