@@ -1,4 +1,4 @@
-import type { QQImageInfo, ReferenceMessageData } from 'qq-official-bot'
+import type { QQImageInfo, ReferenceMessageData, ReferenceMessageNode } from 'qq-official-bot'
 
 export type ConversationType = 'private' | 'group'
 export type SenderRole = 'owner' | 'admin'
@@ -11,6 +11,8 @@ export interface ForwardAttachmentPart {
   width?: number
   height?: number
   imageInfo?: QQImageInfo
+  deliveryUrl?: string
+  deliverySourceId?: string
   sizeText?: string
   url?: string
   /** 官方提供的 WAV 音频副本地址，与原始 url 分开保存。 */
@@ -24,6 +26,7 @@ export interface ForwardNodePart {
   senderName: string
   content: string
   attachments?: ForwardAttachmentPart[]
+  quotes?: ReferenceMessageNode[]
   children?: ForwardNodePart[]
 }
 
@@ -43,6 +46,8 @@ export type MessagePart =
       name?: string
       description?: string
       imageInfo?: QQImageInfo
+      deliveryUrl?: string
+      deliverySourceId?: string
       width?: number
       height?: number
       imageOrigin?: 'attachment' | 'inline'
@@ -72,6 +77,7 @@ export interface BotConfig {
 export interface BotAccount extends BotConfig {
   id: string
   name: string
+  avatarUrl?: string
 }
 
 export interface PublicBotAccount {
@@ -137,6 +143,8 @@ export interface StoredMessage {
 export interface MessageReference {
   id: string
   senderName: string
+  image?: Extract<MessagePart, { type: 'image' }>
+  timestamp: number
   content: string
   status: StoredMessage['status']
   quotedMessage?: ReferenceMessageData
@@ -160,6 +168,7 @@ export interface IncomingMessageLike {
   id?: string
   msg_idx?: string
   quoted_message?: ReferenceMessageData
+  msg_elements?: Array<{ attachments?: Array<{ url?: string }> }>
   message_scene?: {
     ext?: unknown[]
   }

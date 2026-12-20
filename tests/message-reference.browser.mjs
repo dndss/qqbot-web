@@ -7,6 +7,7 @@ import { Readable } from 'node:stream'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createReferenceFixture } from './reference-fixture.ts'
+import { enrichPageImages } from '../src/image-alternatives.ts'
 import { MediaCache } from '../src/media-cache.ts'
 import { handleMediaDownload } from '../src/media-download.ts'
 import { amrBytes, audioName, officialAudioPart, wavBytes } from './audio-fixture.ts'
@@ -19,11 +20,11 @@ const { chromium } = playwright.default ?? playwright
 const fixture = await createReferenceFixture()
 const mediaCache = new MediaCache(fixture.directory)
 await fixture.store.updateMessage(fixture.conversation.id, 'message-420', {
-  parts: [{ type: 'forward', title: '转发的聊天记录', nodes: [
+  parts: [{ type: 'forward', title: '转发\u2067的聊天记录', nodes: [
     { index: 1, senderName: '小雨', content: '周末的徒步路线整理好了，\n大家看看时间合不合适。' },
     { index: 2, senderName: '阿南', content: '路线图在这里：\nhttps://example.com/maps/weekend/walk?route=mountain&start=morning' },
     { index: 3, senderName: '小雨', content: '周六早上九点在地铁站集合，记得带水和防晒帽。' },
-    { index: 4, senderName: '林舟', content: '收到！我带相机。' },
+    { index: 4, senderName: '\u2067林舟', content: '收到！我带相机。\n[关联消息]\n--- 第1条 ---\n    [消息内容] 周六早上九点在地铁站集合，记得带水和防晒帽。\n    [消息类型] 引用消息' },
     { index: 5, senderName: '阿南', content: '上次拍的照片', attachments: [
       { index: 0, kind: 'image', rawType: '图片', url: '/test-markdown-image.svg' },
     ] },
@@ -156,6 +157,7 @@ const server = createServer(async (request, response) => {
     if (messages && request.method === 'POST') { messageSendRequests++; return json(409, { error: 'Test does not send messages' }) }
     if (messages) {
       const result = await fixture.store.listMessagesPage(decodeURIComponent(messages[1]), 200, url.searchParams.get('before') || undefined)
+      enrichPageImages(result.messages)
       result.missingImages = await mediaCache.missingMessageImages(fixture.store.getActiveAccount().id, result.messages, publicDirectory)
       return json(200, result)
     }
@@ -194,13 +196,32 @@ await page.addInitScript(() => {
 page.on('pageerror', (error) => errors.push(String(error)))
 const row = (id) => page.locator(`.message-row[data-message-id="${id}"]`)
 const quote = (id) => row(id).locator('.message-quote-preview')
-const expandQuote = async (id) => {
-  if (await row(id).locator('details').getAttribute('open') === null) await quote(id).click()
-  await row(id).locator('.message-quote-details > *').first().waitFor()
+const excerpt = (id) => quote(id).locator('.message-quote-excerpt')
+const verifyLinkedQuote = async (id, sourceIndex) => {
+  const original = fixture.messages[sourceIndex]
+  const preview = row(id).locator('.message-bubble > button.message-quote-linked')
+  assert.equal(await preview.locator('.message-quote-label').textContent(), original.senderName)
+  assert.equal(await preview.locator('time').getAttribute('datetime'), new Date(original.timestamp).toISOString())
+  assert.match(await preview.locator('time').textContent(), /^\d{2}:\d{2}$/)
+  assert.equal(await excerpt(id).textContent(), original.status === 'recalled' ? '[消息已撤回]' : original.content)
+}
+const snapshot = page.locator('#forward-dialog')
+const openSnapshot = async (id) => {
+  const button = row(id).getByRole('button', { name: /查看引用快照/ })
+  assert.equal(await button.getAttribute('aria-haspopup'), 'dialog')
+  await button.click()
+  await snapshot.waitFor()
+  assert.equal(await snapshot.locator('h2').textContent(), '引用消息的聊天记录')
+  assert.equal(await snapshot.locator('#forward-list').evaluate(el => el.scrollWidth > el.clientWidth), false)
+}
+const closeSnapshot = async () => {
+  await snapshot.getByRole('button', { name: '关闭引用快照' }).click()
+  await snapshot.waitFor({ state: 'hidden' })
+  assert.equal(await snapshot.locator('.forward-node').count(), 0)
 }
 const locateQuote = async (id) => {
   assert.equal(await row(id).locator('details').count(), 0)
-  await row(id).getByRole('button', { name: await quote(id).textContent(), exact: true }).click()
+  await row(id).getByTitle('定位原消息').click()
 }
 const selectFixture = async () => {
   const before = streamRequests.length
@@ -449,7 +470,7 @@ try {
   await selectFixture()
   assert.equal(await page.locator('.message-row').count(), 200)
   assert.equal(await row('message-030').count(), 0)
-  assert.equal(await quote('message-440').textContent(), 'Test sender：Message 30')
+  await verifyLinkedQuote('message-440', 30)
   assert.equal(await row('message-440').locator('details').count(), 0)
   await row('message-440').scrollIntoViewIfNeeded()
   await page.screenshot({ path: join(outputDirectory, 'reference-preview-desktop.png') })
@@ -465,39 +486,88 @@ try {
   await quote('message-442').focus()
   await page.keyboard.press('Enter')
   await row('message-032').and(page.locator('.message-highlighted')).waitFor()
-  assert.equal(await quote('message-444').textContent(), 'Test sender：[消息已撤回]')
+  await verifyLinkedQuote('message-444', 40)
   await locateQuote('message-444')
   await row('message-040').and(page.locator('.message-highlighted')).waitFor()
   assert.equal(await row('message-040').locator('.message-bubble').textContent(), '[消息已撤回]')
-  await expandQuote('message-443')
-  assert.equal(await row('message-443').getByRole('button', { name: '定位原消息' }).count(), 0)
-  assert.equal(await row('message-443').locator('.message-quote-content').textContent(), '原消息未保存在当前会话中')
+  assert.equal(await quote('message-443').count(), 0)
+  assert.equal(await row('message-443').locator('.message-quote-missing').textContent(), '原消息未保存在当前会话中')
 
   const verifyNested = async () => {
-    assert.equal(await row('message-437').locator('.message-bubble').textContent(), '4')
-    assert.equal(await quote('message-437').textContent(), '引用消息')
-    assert.equal(await row('message-437').locator('details').getAttribute('open'), null)
-    await expandQuote('message-437')
-    assert.deepEqual((await row('message-437').locator('.message-quote-content').allTextContents()).map((text) => text.trim()), ['3', '2', '1'])
+    assert.equal(await row('message-410').locator('.message-quote').count(), 0)
+    await verifyLinkedQuote('message-411', 410)
+    assert.equal(await row('message-411').locator('.message-bubble > .message-body').innerText(), '消息2')
+    assert.equal(await excerpt('message-412').textContent(), '消息2')
+    assert.equal(await quote('message-412').locator('time').count(), 0)
+    assert.equal(await row('message-412').locator('.message-bubble > .message-body').innerText(), '消息3')
+    assert.equal(await row('message-412').locator('.message-quote-linked').count(), 0)
+    for (const id of ['message-411', 'message-412', 'message-413']) {
+      const container = row(id).locator('.message-bubble')
+      const card = await container.locator(':scope > .message-quote').boundingBox()
+      const body = await container.locator(':scope > .message-body').boundingBox()
+      const bounds = await container.boundingBox()
+      assert.ok(card.x > bounds.x && card.x + card.width < bounds.x + bounds.width)
+      assert.ok(card.y > bounds.y && card.y + card.height <= body.y)
+    }
+    await row('message-411').evaluate((element) => element.scrollIntoView({ block: 'center' }))
+    await page.screenshot({ path: join(outputDirectory, `quote-chain-${page.viewportSize().width}.png`) })
+    await openSnapshot('message-412')
+    assert.deepEqual(await snapshot.locator('.forward-content').allTextContents(), ['消息1', '消息2', '消息3'])
+    assert.deepEqual(await snapshot.locator('.forward-quote .message-quote-excerpt').allTextContents(), ['消息1', '消息2'])
+    assert.deepEqual(await snapshot.locator('.forward-sender').allTextContents(), ['原消息', '引用消息', '小林同学'])
+    assert.doesNotMatch(await snapshot.textContent(), /TMP_|REFIDX_|消息类型|关联消息/)
+    await snapshot.screenshot({ path: join(outputDirectory, `snapshot-${page.viewportSize().width}.png`) })
+    await closeSnapshot()
+    assert.doesNotMatch(await row('message-412').textContent(), /TMP_|REFIDX_|消息类型|关联消息/)
+    await locateQuote('message-411')
+    await row('message-410').and(page.locator('.message-highlighted')).waitFor()
+    await row('message-413').evaluate((element) => element.scrollIntoView({ block: 'end' }))
+    assert.equal(await excerpt('message-413').evaluate((element) => element.scrollWidth > element.clientWidth), true)
+    await openSnapshot('message-413')
+    assert.equal(await snapshot.locator('.forward-content').first().textContent(), '长文本'.repeat(200) + '\n第二行')
+    await page.keyboard.press('Escape')
+    await snapshot.waitFor({ state: 'hidden' })
+    for (const id of ['message-415', 'message-416']) {
+      const thumbnail = quote(id).locator('img')
+      await thumbnail.scrollIntoViewIfNeeded()
+      await thumbnail.evaluate(img => img.decode())
+      assert.doesNotMatch(await quote(id).textContent(), /无文字内容|暂不可用|\[图片\]/)
+    }
+    await openSnapshot('message-418')
+    assert.equal(await snapshot.locator('.forward-node').count(), 3)
+    assert.deepEqual(await snapshot.locator('.forward-content').allTextContents(), ['111', '333'])
+    assert.doesNotMatch(await snapshot.textContent(), /无文字内容|关联消息|附件1|URL:|rkey=|引用原文/)
+    await snapshot.locator('.forward-quote img').evaluate(img => img.decode())
+    await snapshot.locator('.message-image-link').click()
+    await page.locator('#image-lightbox-dialog[open]').waitFor()
+    await page.keyboard.press('Escape')
+    await closeSnapshot()
+    assert.equal(await row('message-437').locator('.message-body').textContent(), '4')
+    assert.equal(await excerpt('message-437').textContent(), '3')
+    assert.equal(await row('message-437').locator('details').count(), 0)
+    await openSnapshot('message-437')
+    assert.deepEqual(await snapshot.locator('.forward-content').allTextContents(), ['1', '2', '3', '4'])
+    await closeSnapshot()
     assert.equal(await row('message-437').getByRole('button', { name: '定位原消息' }).count(), 0)
     assert.equal(await row('message-437').textContent().then((text) => text.includes('TMP-')), false)
-    await row('message-437').scrollIntoViewIfNeeded()
-    await quote('message-437').click()
-    assert.equal(await row('message-437').locator('details').getAttribute('open'), null)
-    await expandQuote('message-437')
   }
   await verifyNested()
   await page.screenshot({ path: join(outputDirectory, 'nested-reference-desktop.png') })
-  await expandQuote('message-438')
-  assert.deepEqual(await row('message-438').locator('.message-quote-content').allTextContents(), ['1'])
+  assert.equal(await excerpt('message-438').textContent(), '1')
+  await openSnapshot('message-438')
+  assert.deepEqual(await snapshot.locator('.forward-content').allTextContents(), ['1', '2'])
+  await closeSnapshot()
   assert.equal(await row('message-438').getByRole('button', { name: '定位原消息' }).count(), 0)
-  assert.equal(await quote('message-439').textContent(), 'Test sender：4')
+  await verifyLinkedQuote('message-439', 437)
   await locateQuote('message-439')
   await row('message-437').and(page.locator('.message-highlighted')).waitFor()
-  assert.deepEqual((await row('message-437').locator('.message-quote-content').allTextContents()).map((text) => text.trim()), ['3', '2', '1'])
-  await expandQuote('message-434')
-  assert.equal(await row('message-434').locator('.message-quote-details img').count(), 0)
-  assert.equal(await row('message-434').locator('.message-quote-content').textContent(), '<img src=x onerror="unsafe()">')
+  assert.equal(await excerpt('message-437').textContent(), '3')
+  assert.equal(await excerpt('message-434').textContent(), '<img src=x onerror="unsafe()">')
+  assert.equal(await quote('message-434').locator('img').count(), 0)
+  await openSnapshot('message-434')
+  assert.equal(await snapshot.locator('img, script').count(), 0)
+  assert.deepEqual(await snapshot.locator('.forward-content').allTextContents(), ['<img src=x onerror="unsafe()">', '<script>unsafe()</script>'])
+  await closeSnapshot()
 
   const forwardDialog = page.locator('#forward-dialog')
   const openForward = async (id) => {
@@ -509,12 +579,20 @@ try {
     if (!mobile) await page.emulateMedia({ colorScheme: 'dark' })
     const card = row('message-420').locator('.forward-card')
     assert.equal(await card.locator('.forward-preview').count(), 4)
+    assert.equal(await card.locator('.forward-title').textContent(), '转发的聊天记录')
+    assert.equal(await card.locator('.forward-preview').last().textContent(), '林舟：收到！我带相机。')
     assert.equal(await card.locator('.forward-count').textContent(), '查看5条转发消息')
     assert.equal(await row('message-420').locator('img, .forward-node').count(), 0)
     await card.scrollIntoViewIfNeeded()
     await card.screenshot({ path: join(outputDirectory, `forward-card-${page.viewportSize().width}.png`) })
     await openForward('message-420')
     assert.equal(await forwardDialog.locator('.forward-node').count(), 5)
+    const reply = forwardDialog.locator('.forward-node').nth(3)
+    assert.equal(await reply.locator('.forward-sender').textContent(), '林舟')
+    assert.equal(await reply.locator('.forward-quote .message-quote-label').textContent(), '引用消息')
+    assert.equal(await reply.locator('.forward-quote .message-quote-excerpt').textContent(), '周六早上九点在地铁站集合，记得带水和防晒帽。')
+    assert.equal(await reply.locator('.forward-quote + .forward-content').textContent(), '收到！我带相机。')
+    assert.doesNotMatch(await forwardDialog.textContent(), /关联消息|--- 第1条 ---|消息类型/)
     assert.equal(await forwardDialog.locator('.forward-content a').getAttribute('href'), 'https://example.com/maps/weekend/walk?route=mountain&start=morning')
     assert.equal(await forwardDialog.locator('#forward-list').evaluate((element) => element.scrollWidth > element.clientWidth), false)
     await forwardDialog.screenshot({ path: join(outputDirectory, `forward-dialog-${page.viewportSize().width}.png`) })
@@ -700,6 +778,9 @@ try {
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     await bubble.click({ button: 'right' })
   }
+  await openCopyMenu(row('message-411').locator('.message-body'))
+  await copyWhole.click()
+  assert.equal(await page.evaluate(() => window.testCopiedText), '消息2', 'copying a reply excludes its quote')
   await openCopyMenu(textBubble)
   assert.equal(await copySelected.isDisabled(), true)
   await copyWhole.click()
@@ -772,7 +853,7 @@ try {
   await verifyNested()
   assert.equal(await page.locator('body').evaluate((body) => body.scrollWidth <= window.innerWidth), true)
   await page.screenshot({ path: join(outputDirectory, 'nested-reference-mobile.png') })
-  assert.equal(await quote('message-440').textContent(), 'Test sender：Message 30')
+  await verifyLinkedQuote('message-440', 30)
   await row('message-440').scrollIntoViewIfNeeded()
   assert.ok((await quote('message-440').boundingBox()).height >= 44)
   await page.screenshot({ path: join(outputDirectory, 'reference-preview-mobile.png') })
@@ -818,7 +899,7 @@ try {
   await touchPage.locator('.message-row[data-message-id="message-432"]').getByRole('button', { name: '停止语音', exact: true }).tap()
   assert.equal(await touchAudio.evaluate((element) => element.paused && element.currentTime === 0), true)
   const touchQuote = touchPage.locator('.message-row[data-message-id="message-440"] .message-quote-linked')
-  assert.equal(await touchQuote.textContent(), 'Test sender：Message 30')
+  assert.equal(await touchQuote.locator('.message-quote-excerpt').textContent(), 'Message 30')
   await touchQuote.tap()
   await touchPage.locator('.message-row[data-message-id="message-030"].message-highlighted').waitFor()
   const longPressPrevented = await touchBubble.evaluate((bubble) => {

@@ -7,9 +7,11 @@ import { runInNewContext } from 'node:vm'
 
 // Execute the real server functions without its data initialization or HTTP listener.
 const source = await readFile(new URL('../src/server.ts', import.meta.url), 'utf8')
+const statusSource = source.slice(source.indexOf('function statusPayload('), source.indexOf('function publish('))
+const guards = source.slice(source.indexOf('function requireCurrentBot('), source.indexOf('function checkApiInterval('))
 const lifecycleSource = source.slice(source.indexOf('async function connectBot()'), source.indexOf('interface SendMessageInput'))
 const serverLifecycle = source.slice(source.indexOf('server.listen(port, host,'))
-const compiled = stripTypeScriptTypes(`${lifecycleSource}\n${serverLifecycle}`)
+const compiled = stripTypeScriptTypes([statusSource, guards, lifecycleSource, serverLifecycle].join('\n'))
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -23,6 +25,8 @@ function fixture(args: string[] = []) {
   const errors: unknown[][] = []
   const logs: string[] = []
   const exits: number[] = []
+  const account = { id: 'account-fixture', appid: 'test-app', name: '本地名称', secret: 'test-only', avatarUrl: '' }
+  const events: { event: string; data: unknown }[] = []
   const process = Object.assign(new EventEmitter(), {
     argv: ['node', 'src/server.ts', ...args],
     exit: (code: number) => exits.push(code),
@@ -35,14 +39,21 @@ function fixture(args: string[] = []) {
       instances.push(this)
     }
     start(): Promise<void> { return Promise.resolve() }
+    async getSelfInfo(): Promise<{ avatar: string }> { return { avatar: '' } }
     stop(): Promise<void> { this.stopCalls++; return Promise.resolve() }
   }
   const context = {
+    URL,
     Bot: FakeBot,
     ReceiverMode: { WEBSOCKET: 'websocket' },
     store: {
-      getActiveAccount: (): { id: string } | null => ({ id: 'account-fixture' }),
+      getActiveAccount: (): typeof account | null => account,
       getConfig: async () => ({ appid: 'test-app', secret: 'test-only' }),
+      updateBotAvatar: async (id: string, appid: string, url: string) => {
+        if (account.id !== id || account.appid !== appid) return false
+        account.avatarUrl = url
+        return true
+      },
     },
     bot: null as FakeBot | null,
     botAppid: '',
@@ -68,6 +79,8 @@ function fixture(args: string[] = []) {
     state: 'disconnected',
     get connectionState() { return this.state },
     stateError: '',
+    get connectionError() { return this.stateError },
+    publish: (event: string, data: unknown) => events.push({ event, data }),
     setConnectionState: (state: string, error = '') => { context.state = state; context.stateError = error },
     handleIncoming: async (_event: unknown, _account: string): Promise<void> => {},
     errorMessage: (error: unknown) => String((error as Error)?.message ?? error),
@@ -83,8 +96,56 @@ function fixture(args: string[] = []) {
     disconnectBot(): Promise<number>
     shutdown(): Promise<void>
   }
-  return { context, api, instances, errors, exits, process, FakeBot, logs, onListening }
+  return { context, api, instances, errors, exits, process, FakeBot, logs, onListening, account, events }
 }
+
+test('avatar lookup does not delay startup and sends only public profile fields when ready', async () => {
+  const { FakeBot, onListening, events, context } = fixture(['--connect'])
+  const pending = deferred<{ avatar: string }>()
+  FakeBot.prototype.getSelfInfo = () => pending.promise
+  await onListening()
+  assert.equal(context.state, 'connected')
+  assert.equal(events.length, 0)
+  const avatar = 'https://thirdqq.qlogo.cn/g?b=oidb&k=demo&s=0'
+  pending.resolve({ avatar })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(structuredClone(events), [{
+    event: 'status',
+    data: {
+      state: 'connected', error: '', selfId: null,
+      account: { id: 'account-fixture', appid: 'test-app', name: '本地名称', avatarUrl: avatar },
+    },
+  }])
+})
+
+test('late avatar from a previous connection cannot replace a newer one', async () => {
+  const { FakeBot, api, account, events } = fixture()
+  const first = deferred<{ avatar: string }>()
+  FakeBot.prototype.getSelfInfo = () => first.promise
+  await api.connectBot()
+  FakeBot.prototype.getSelfInfo = async () => ({ avatar: 'https://example.org/new.png' })
+  await api.connectBot()
+  first.resolve({ avatar: 'https://example.org/old.png' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(account.avatarUrl, 'https://example.org/new.png')
+  assert.equal(events.length, 1)
+})
+
+test('failed or invalid avatar lookups preserve cached avatar and connection', async () => {
+  const { FakeBot, api, account, context, events, logs, errors } = fixture()
+  account.avatarUrl = 'https://example.org/cached.png'
+  FakeBot.prototype.getSelfInfo = async () => { throw new Error('test-only') }
+  await api.connectBot()
+  for (const avatar of ['', 'javascript:alert(1)', 'https://test-only@example.org/']) {
+    FakeBot.prototype.getSelfInfo = async () => ({ avatar })
+    await api.connectBot()
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(context.state, 'connected')
+  assert.equal(account.avatarUrl, 'https://example.org/cached.png')
+  assert.equal(events.length, 0)
+  assert.doesNotMatch(JSON.stringify([logs, errors]), /test-only/)
+})
 
 test('startup connects the selected bot only with --connect and after the HTTP listener is ready', async () => {
   const manual = fixture()

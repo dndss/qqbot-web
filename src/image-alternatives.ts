@@ -1,34 +1,89 @@
 import { createHash } from 'node:crypto'
-import { parseImageUrl, type QQImageInfo } from 'qq-official-bot'
+import { parseForwardReference, parseImageUrl, parseReferenceMessage, type ImageService, type QQImageInfo, type ReferenceMessageNode } from 'qq-official-bot'
 import { forwardAttachments } from './forward-message.ts'
-import type { StoredMessage } from './types.ts'
+import type { ForwardNodePart, StoredMessage } from './types.ts'
 
-export type ImageAlternative = {
-  url: string
-  source: 'file' | 'content'
-  sourceMessageId: string
-}
+export type ImageAlternative =
+  | { url: string; source: 'file' | 'content'; sourceMessageId: string }
+  | { url: string; source: 'live'; sourceMessageId?: string }
 
 type Image = { url?: string; forwarded: boolean; inline?: boolean }
 type Locator = { messageId: string; index: number; timestamp: number; urlHash: string; fileId: string }
 type ReadMessage = (path: string, messageId: string) => Promise<StoredMessage | undefined>
 
+// 旧版会丢弃纯图片附件，但下一条嵌套快照可能仍保留原图。只补全展示副本，不推断引用 ID。
+function restoreEmptyQuote(original: StoredMessage, reply: StoredMessage, next: StoredMessage) {
+  const empty = reply.quotedMessage?.nodes
+  const nodes = next.quotedMessage?.nodes
+  if (!reply.refMsgIdx || reply.reference || empty?.length !== 1 || empty[0].content.trim() ||
+      empty[0].attachments?.length || empty[0].children?.length || empty[0].msg_idx !== reply.refMsgIdx ||
+      nodes?.length !== 1 || nodes[0].content.trim() !== reply.content.trim() || !reply.content.trim() ||
+      nodes[0].children?.length !== 1) return
+  if ([original, reply, next].some(item => item.status === 'recalled' || item.direction !== 'incoming' ||
+      item.conversationId !== next.conversationId) || reply.senderId !== next.senderId ||
+      next.timestamp - original.timestamp > 60_000) return
+  const child = nodes[0].children[0]
+  const source = original.parts?.[0]
+  if (child.content.trim() || child.attachments?.length !== 1 || child.attachments[0].type !== 'image' ||
+      original.parts?.length !== 1 || source?.type !== 'image' || !source.url || source.imageOrigin === 'inline') return
+  const file = parseImageUrl(source.url)
+  const quoted = parseImageUrl(child.attachments[0].url ?? '')
+  if (file && quoted && fileKey(file) === fileKey(quoted)) empty[0].attachments = child.attachments
+}
+
 /** 仅补充本次分页返回的副本，旧消息也能参与前端的同图重试。 */
-export function enrichPageImages(messages: StoredMessage[]): void {
-  function enrich(image: { url?: string; imageInfo?: QQImageInfo }) {
-    if (!image.url || image.imageInfo) return
-    const info = parseImageUrl(image.url)
-    if (info) image.imageInfo = info
+export function enrichPageImages(messages: StoredMessage[], service?: ImageService): void {
+  function enrich(image: { url?: string; imageInfo?: QQImageInfo; deliveryUrl?: string; deliverySourceId?: string }, scope: string) {
+    if (!image.url) return
+    const info = image.imageInfo ?? parseImageUrl(image.url)
+    if (!info) return
+    image.imageInfo = info
+    const preferred = service?.latestImage(image.url, scope)
+    if (preferred && preferred.url !== image.url) {
+      image.deliveryUrl = preferred.url
+      if (preferred.sourceId) image.deliverySourceId = preferred.sourceId
+    }
   }
-  for (const message of messages) {
-    if (message.direction !== 'incoming' || message.status === 'recalled') continue
-    for (const part of message.parts ?? []) {
-      if (part.type === 'image' && part.imageOrigin !== 'inline') enrich(part)
-      if (part.type === 'forward') {
-        for (const attachment of forwardAttachments(part.nodes)) {
-          if (attachment.kind === 'image') enrich(attachment)
-        }
+  function enrichQuotes(nodes: ReferenceMessageNode[], scope: string) {
+    for (const node of nodes) {
+      for (const attachment of node.attachments ?? []) {
+        if (attachment.type === 'image') enrich(attachment, scope)
       }
+      if (node.children) enrichQuotes(node.children, scope)
+    }
+  }
+  function enrichForwardNodes(nodes: ForwardNodePart[], scope: string) {
+    for (const node of nodes) {
+      // 旧记录将引用区保存在正文里。只还原分页副本，保留已有的媒体地址和序号。
+      if (!node.quotes && node.content) {
+        const reference = parseForwardReference(node.content)
+        if (reference) Object.assign(node, reference)
+      }
+      if (node.quotes) enrichQuotes(node.quotes, scope)
+      for (const attachment of node.attachments ?? []) {
+        if (attachment.kind === 'image') enrich(attachment, scope)
+      }
+      if (node.children) enrichForwardNodes(node.children, scope)
+    }
+  }
+  for (const [index, message] of messages.entries()) {
+    if (message.status === 'recalled') continue
+    if (message.reference?.image) enrich(message.reference.image, message.conversationId)
+    if (message.direction !== 'incoming') continue
+    const snapshot = message.quotedMessage
+    if (snapshot?.raw) {
+      const parsed = parseReferenceMessage({ message_type: 103, msg_elements: [{ content: snapshot.raw }] })
+      if (parsed?.nodes.length && !parsed.raw) {
+        message.quotedMessage = snapshot.truncated ? { ...parsed, truncated: true } : parsed
+      }
+    }
+    if (message.quotedMessage) {
+      enrichQuotes(message.quotedMessage.nodes, message.conversationId)
+      if (index >= 2) restoreEmptyQuote(messages[index - 2], messages[index - 1], message)
+    }
+    for (const part of message.parts ?? []) {
+      if (part.type === 'image' && part.imageOrigin !== 'inline') enrich(part, message.conversationId)
+      if (part.type === 'forward') enrichForwardNodes(part.nodes, message.conversationId)
     }
   }
 }
@@ -89,7 +144,7 @@ export class ConversationImageIndex {
     }
   }
 
-  async alternatives(messageId: string, index: number, read: ReadMessage): Promise<ImageAlternative[] | undefined> {
+  async alternatives(messageId: string, index: number, read: ReadMessage, service?: ImageService): Promise<ImageAlternative[] | undefined> {
     const path = this.#paths.get(messageId)
     const message = path && await read(path, messageId)
     if (!message || message.status === 'recalled') return
@@ -132,6 +187,16 @@ export class ConversationImageIndex {
     }
     if (!alternatives.length) await find(this.#byFile.get(file) ?? [], 'file')
     if (content) await find(this.#byContent.get(content) ?? [], 'content')
-    return alternatives
+    // 页面打开后可能收到新凭证。SDK 只对同会话来源返回消息 ID，跨会话无需查另一份历史。
+    const live = service?.latestImage(target.url, message.conversationId)
+    if (!live || live.url === target.url) return alternatives
+    const latest: ImageAlternative = { source: 'live', url: live.url }
+    if (live.sourceId) {
+      const sourcePath = this.#paths.get(live.sourceId)
+      const source = sourcePath && await read(sourcePath, live.sourceId)
+      if (!source || source.direction !== 'incoming' || source.status === 'recalled') return alternatives
+      latest.sourceMessageId = live.sourceId
+    }
+    return [latest, ...alternatives.filter(item => item.url !== live.url)].slice(0, 2)
   }
 }

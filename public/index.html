@@ -18,16 +18,14 @@
         } catch {}
       })()
     </script>
-    <link rel="stylesheet" href="/styles.css?v=37" />
+    <link rel="stylesheet" href="/styles.css?v=40" />
   </head>
   <body>
     <main id="app-shell" class="app-shell" aria-label="QQ Bot 消息工作台"></main>
     <div id="startup" role="status">正在打开消息工作台…</div>
     <div hidden>
       <nav id="navigation" aria-label="工作台导航">
-        <button id="profile-button" type="button" title="当前机器人" aria-label="当前机器人">
-          <img src="/favicon.svg" alt="" />
-        </button>
+        <button id="profile-button" data-bot-avatar type="button" title="当前机器人" aria-label="当前机器人"></button>
         <button id="messages-tab" class="icon-button" type="button" aria-label="消息" title="消息" aria-pressed="true">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3C6.3 3 2 6.9 2 11.8c0 2.6 1.3 5 3.5 6.6L5 21l4.4-1.1a12 12 0 0 0 2.6.3c5.7 0 10-3.7 10-8.4S17.7 3 12 3Z"/><path class="chat-smile" d="M8.5 13.5q3.5 3.2 7 0"/></svg>
           <span>消息</span><b id="total-unread" class="folder-count hidden"></b>
@@ -49,7 +47,7 @@
       </nav>
       <header id="inbox-header">
         <div class="bot-status-strip">
-          <img class="phone-profile" src="/favicon.svg" alt="" />
+          <span class="phone-profile" data-bot-avatar aria-hidden="true"></span>
           <select id="account-select" aria-label="当前 Bot 账号"></select>
           <button id="connection-info" class="connection-info" type="button" title="查看连接状态">
             <span id="status-dot" class="status-dot"></span>
@@ -348,6 +346,21 @@
             <button id="refresh-qr" class="primary-button" type="button">刷新二维码</button>
           </div>
         </section>
+        <section id="update-settings" class="update-settings" aria-labelledby="update-title">
+          <div class="update-heading">
+            <div>
+              <h3 id="update-title">Web 工作台更新</h3>
+              <p>检查远程 Git 分支，更新时会依次执行 git pull 和 pnpm install。</p>
+            </div>
+            <span id="update-state" class="update-state" role="status" aria-live="polite">尚未检查</span>
+          </div>
+          <div class="update-actions">
+            <button id="check-update-button" class="secondary-button" type="button">检查更新</button>
+            <button id="apply-update-button" class="primary-button" type="button" disabled>一键更新</button>
+          </div>
+          <p id="update-detail" class="update-detail"></p>
+          <pre id="update-log" class="update-log hidden" tabindex="0" aria-label="更新日志"></pre>
+        </section>
       </form>
     </dialog>
 
@@ -409,8 +422,8 @@
 
     <div id="context-menu" class="context-menu hidden" role="menu"></div>
     <div id="toast" class="toast" role="status"></div>
-    <script src="/kuikly.js?v=1"></script>
+    <script src="/kuikly.js?v=2"></script>
     <script type="importmap">{"imports":{"markdown-it/browser":"/vendor/markdown-it.js?v=15.0.3"}}</script>
-    <script type="module" src="/app.js?v=43"></script>
+    <script type="module" src="/app.js?v=49"></script>
   </body>
 </html>

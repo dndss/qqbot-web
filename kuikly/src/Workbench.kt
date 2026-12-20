@@ -107,6 +107,7 @@ class Workbench(private val ready: (dynamic) -> Unit) : Pager() {
         }
         api.inbox = { open: (String) -> Unit, time: (Double) -> String -> Inbox(this, open, time)::update }
         api.avatar = ::avatar
+        api.botAvatar = BotAvatar::update
         api.message = ::messageRow
         ready(api)
     }

@@ -60,6 +60,25 @@ test('startup removes the retired setting from all accounts without changing sel
   })
 })
 
+test('bot avatar persists per account and is cleared when its AppID changes', async (t) => {
+  const store = await temporaryStore(t)
+  await store.initialize()
+  const first = await store.saveAccount({ appid: 'a', secret: 'secret-a', name: 'First' })
+  const avatarUrl = 'https://example.org/first.png'
+  assert.equal(await store.updateBotAvatar(first.id, first.appid, avatarUrl), true)
+  assert.equal(await store.updateBotAvatar(first.id, first.appid, avatarUrl), false)
+  const reopened = new JsonStore(store.dataDirectory)
+  await reopened.initialize()
+  assert.deepEqual(reopened.getActiveAccount(), { ...first, avatarUrl })
+  await reopened.saveAccount({ appid: 'b', secret: 'secret-b', name: 'Second' })
+  assert.equal(await reopened.updateBotAvatar(first.id, first.appid, 'https://example.org/late.png'), false)
+  assert.equal(reopened.getActiveAccount()?.avatarUrl, undefined)
+  assert.deepEqual(await reopened.selectAccount(first.id), { ...first, avatarUrl })
+  await reopened.saveAccount({ ...first, appid: 'c' }, first.id)
+  assert.equal(await reopened.updateBotAvatar(first.id, first.appid, avatarUrl), false)
+  assert.equal(reopened.getActiveAccount()?.avatarUrl, undefined)
+})
+
 test('legacy import and account edits persist only supported settings', async (t) => {
   const store = await temporaryStore(t)
   const oldConfig = { appid: 'legacy', secret: 'test-only', sandbox: true }

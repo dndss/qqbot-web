@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { ConversationImageIndex, type ImageAlternative } from './image-alternatives.ts'
+import type { ImageService } from 'qq-official-bot'
 import type {
   AccountRegistry,
   BotAccount,
@@ -99,12 +100,15 @@ function referenceSnapshot(message: StoredMessage, indexes: MessageIndexes, seen
   const target = resolveReference(message, indexes)
   if (!target || seen.has(target.id)) return
   seen.add(target.id)
+  const image = target.status !== 'recalled' && seen.size === 2 && target.parts?.find(part => part.type === 'image')
   const reference = target.status === 'recalled' ? undefined : referenceSnapshot(target, indexes, seen)
   return {
     id: target.id,
     senderName: target.senderName,
+    timestamp: target.timestamp,
     content: target.status === 'recalled' ? '[消息已撤回]' : target.content,
     status: target.status,
+    ...(image ? { image: { ...image } } : {}),
     ...(target.status !== 'recalled' && target.quotedMessage ? { quotedMessage: target.quotedMessage } : {}),
     ...(reference ? { reference } : {}),
   }
@@ -211,6 +215,7 @@ export class JsonStore {
         const index = registry.accounts.findIndex((item) => item.id === accountId)
         if (index < 0) throw new Error('Bot 账号不存在')
         account = { ...registry.accounts[index], appid, secret, name }
+        if (registry.accounts[index].appid !== appid) delete account.avatarUrl
         registry.accounts[index] = account
       } else {
         account = { id: randomUUID(), appid, secret, name }
@@ -219,6 +224,16 @@ export class JsonStore {
       registry.selectedAccountId = account.id
       await this.#saveRegistry(registry)
       return structuredClone(account)
+    })
+  }
+
+  async updateBotAvatar(accountId: string, appid: string, avatarUrl: string): Promise<boolean> {
+    return this.#enqueue(async () => {
+      const active = this.getActiveAccount()
+      if (!active || active.id !== accountId || active.appid !== appid || active.avatarUrl === avatarUrl) return false
+      const accounts = this.#registry.accounts.map(account => account.id === accountId ? { ...account, avatarUrl } : account)
+      await this.#saveRegistry({ ...this.#registry, accounts })
+      return true
     })
   }
 
@@ -266,7 +281,7 @@ export class JsonStore {
   }
 
   getImageAlternatives(
-    conversationId: string, messageId: string, index: number, accountId: string,
+    conversationId: string, messageId: string, index: number, accountId: string, service?: ImageService,
   ): Promise<ImageAlternative[] | undefined> {
     return this.#withAccount(async (activeId) => {
       const files = await this.#messageFiles(activeId, conversationId)
@@ -288,7 +303,7 @@ export class JsonStore {
       return images.alternatives(messageId, index, async (path, id) => {
         const file = partitions.get(path)
         if (file) return (await this.#findMessages([file], [id])).get(id)?.message
-      })
+      }, service)
     }, undefined, accountId)
   }
 

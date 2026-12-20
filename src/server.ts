@@ -9,6 +9,7 @@ import { enrichPageImages } from './image-alternatives.ts'
 import { handleMediaRequest } from './media-download.ts'
 import { imageMetadata, messageElementUrl, normalizeMediaPart } from './message-media.ts'
 import { QrLoginError, waitForQrLogin } from './qr-login.ts'
+import { checkForUpdates, performUpdate, type UpdateResult } from './update.ts'
 import {
   cacheForwardImages,
   hasUncachedForwardImages,
@@ -72,6 +73,20 @@ let connectionOperation = 0
 let pendingQrLogin: AbortController | null = null
 let shuttingDown = false
 let shutdownPromise: Promise<void> | null = null
+let updatePromise: Promise<UpdateResult> | null = null
+let updateState: {
+  state: 'idle' | 'running' | 'completed' | 'failed'
+  phase: 'git-pull' | 'pnpm-install' | null
+  message: string
+  startedAt: number | null
+  finishedAt: number | null
+} = {
+  state: 'idle',
+  phase: null,
+  message: '',
+  startedAt: null,
+  finishedAt: null,
+}
 const botStops = new WeakMap<Bot, Promise<void>>()
 const pendingBotStops = new Set<Promise<void>>()
 const failedBotStops = new Set<Bot>()
@@ -92,13 +107,17 @@ function statusPayload() {
     state: connectionState,
     error: connectionError,
     selfId: bot?.self_id ?? null,
-    account: account ? { id: account.id, appid: account.appid, name: account.name } : null,
+    account: account ? { id: account.id, appid: account.appid, name: account.name, avatarUrl: account.avatarUrl } : null,
   }
 }
 
 function publish(event: string, data: unknown): void {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
   for (const client of sseClients) client.write(payload)
+}
+
+function publishUpdateState(): void {
+  publish('update', updateState)
 }
 
 function setConnectionState(state: ConnectionState, error = ''): void {
@@ -269,13 +288,14 @@ async function prepareConversationMessages(
     await store.updateMessages(conversationId, upgrades, accountId)
     page = await store.listMessagesPage(conversationId, limit, before, through, accountId)
   }
-  enrichPageImages(page.messages)
   const missingImages = await mediaCache.missingMessageImages(accountId, page.messages, publicDirectory)
   if (missingImages.length) page.missingImages = missingImages
   if (store.getActiveAccount()?.id !== accountId) throw new Error('Bot 账号已切换，请重新操作')
   if (imageDelivery === 'cache') {
-    scheduleForwardImageCache(conversationId, accountId, !before && !through && limit === 200 ? page.messages : undefined)
+    // 缓存任务可能写回消息，不能把用于本次展示的临时凭证传给它。
+    scheduleForwardImageCache(conversationId, accountId, !before && !through && limit === 200 ? structuredClone(page.messages) : undefined)
   }
+  enrichPageImages(page.messages, accountId === botAccountId ? bot?.imageService : undefined)
   return page
 }
 
@@ -460,7 +480,15 @@ async function handleIncoming(event: IncomingMessageLike, accountId: string): Pr
   const conversation = await store.addMessage(normalized.conversation, normalized.message, accountId)
   if (!conversation || accountId !== store.getActiveAccount()?.id) return
   const message = await store.withMessageReference(normalized.message, accountId)
-  if (accountId === store.getActiveAccount()?.id) publish('message', { conversation, message })
+  if (accountId !== botAccountId || accountId !== store.getActiveAccount()?.id) return
+  const service = bot?.imageService
+  // 凭证归属由 SDK 判断。引用附件也能更新凭证，无需把引用原文传给浏览器。
+  const isSource = (url?: string) => !!url && service?.latestImage(url, message.conversationId)?.sourceId === message.id
+  const imageKeyUpdated = message.parts?.some(part => part.type === 'image' && part.imageOrigin === 'attachment' && isSource(part.url))
+    || (Array.isArray(event.msg_elements) && event.msg_elements.some(element =>
+      Array.isArray(element?.attachments) && element.attachments.some(item => isSource(item?.url))))
+  enrichPageImages([message], service)
+  publish('message', { conversation, message, accountId, imageKeyUpdated })
 }
 
 async function connectBot(): Promise<void> {
@@ -495,6 +523,7 @@ async function connectBot(): Promise<void> {
     await nextBot.start()
     if (operation !== connectionOperation || bot !== nextBot || shuttingDown) throw new Error('连接操作已取消')
     setConnectionState('connected')
+    void refreshBotAvatar(nextBot, accountId, config.appid, operation)
   } catch (error) {
     if (nextBot) {
       if (bot === nextBot) clearCurrentBot()
@@ -506,6 +535,24 @@ async function connectBot(): Promise<void> {
     }
     if (operation === connectionOperation) setConnectionState('error', errorMessage(error))
     throw error
+  }
+}
+
+// Avatar lookup must not hold up connection, QR login or message delivery.
+async function refreshBotAvatar(instance: Bot, accountId: string, appid: string, operation: number): Promise<void> {
+  try {
+    const { avatar } = await instance.getSelfInfo()
+    assertCurrentOperation(instance, accountId, operation)
+    if (!avatar) return
+    const url = new URL(avatar)
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return
+    if (!await store.updateBotAvatar(accountId, appid, url.href)) return
+    assertCurrentOperation(instance, accountId, operation)
+    publish('status', statusPayload())
+  } catch {
+    if (operation === connectionOperation && bot === instance && !shuttingDown) {
+      console.warn('[Bot] 暂时无法更新机器人头像，将继续使用缓存或默认头像。')
+    }
   }
 }
 
@@ -584,7 +631,7 @@ type MediaMessageType = NonNullable<SendMessageInput['media']>['type']
 const mediaUploadLimits: Record<MediaMessageType, { label: string; extensions?: string[]; hardLimit: number }> = {
   image: { label: '图片', extensions: ['.png', '.jpg'], hardLimit: 200 * 1024 * 1024 },
   video: { label: '视频', extensions: ['.mp4'], hardLimit: 200 * 1024 * 1024 },
-  audio: { label: '语音', extensions: ['.silk'], hardLimit: 200 * 1024 * 1024 },
+  audio: { label: '语音', extensions: ['.silk', '.mp3', '.wav', '.ogg'], hardLimit: 200 * 1024 * 1024 },
   file: { label: '文件', hardLimit: 200 * 1024 * 1024 },
 }
 
@@ -748,6 +795,7 @@ async function recallMessage(
     ? await instance.recallPrivateMessage(conversation.targetId, message.id)
     : await instance.recallGroupMessage(conversation.targetId, message.id)
   if (!recalled) throw new Error('QQ 接口未确认消息撤回成功')
+  instance.imageService?.forget(conversation.id, message.id)
   const updated = await store.updateMessage(conversation.id, message.id, {
     status: 'recalled',
     recalledAt: Date.now(),
@@ -1026,6 +1074,78 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     return true
   }
 
+  if (url.pathname === '/api/update/status' && request.method === 'GET') {
+    sendJson(response, 200, updateState)
+    return true
+  }
+
+  if (url.pathname === '/api/update/check' && request.method === 'GET') {
+    sendJson(response, 200, await checkForUpdates(applicationDirectory))
+    return true
+  }
+
+  if (url.pathname === '/api/update' && request.method === 'POST') {
+    if (request.headers['sec-fetch-site'] === 'cross-site') {
+      sendJson(response, 403, { error: '请从工作台发起更新' })
+      return true
+    }
+    if (updatePromise) {
+      sendJson(response, 409, { error: '更新正在进行中，请稍候。', status: updateState })
+      return true
+    }
+    if (shuttingDown) {
+      sendJson(response, 503, { error: '服务正在关闭' })
+      return true
+    }
+
+    const startedAt = Date.now()
+    updateState = {
+      state: 'running',
+      phase: 'git-pull',
+      message: '正在拉取 Git 更新…',
+      startedAt,
+      finishedAt: null,
+    }
+    publishUpdateState()
+    const operation = performUpdate(applicationDirectory, (progress) => {
+      updateState = { ...updateState, phase: progress.phase, message: progress.message }
+      publishUpdateState()
+    })
+    updatePromise = operation
+    try {
+      const result = await operation
+      updateState = {
+        state: result.ok ? 'completed' : 'failed',
+        phase: null,
+        message: result.message,
+        startedAt: result.startedAt,
+        finishedAt: result.finishedAt,
+      }
+      publishUpdateState()
+      sendJson(response, result.ok ? 200 : 500, result)
+    } catch (error) {
+      const result: UpdateResult = {
+        ok: false,
+        startedAt,
+        finishedAt: Date.now(),
+        steps: [],
+        message: `更新执行失败：${errorMessage(error)}`,
+      }
+      updateState = {
+        state: 'failed',
+        phase: null,
+        message: result.message,
+        startedAt: result.startedAt,
+        finishedAt: result.finishedAt,
+      }
+      publishUpdateState()
+      sendJson(response, 500, result)
+    } finally {
+      updatePromise = null
+    }
+    return true
+  }
+
   if (url.pathname === '/api/qr-login' && request.method === 'POST') {
     await handleQrLogin(request, response)
     return true
@@ -1112,6 +1232,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
       Connection: 'keep-alive',
     })
     response.write(`event: status\ndata: ${JSON.stringify(statusPayload())}\n\n`)
+    response.write(`event: update\ndata: ${JSON.stringify(updateState)}\n\n`)
     sseClients.add(response)
     request.on('close', () => sseClients.delete(response))
     return true
@@ -1149,7 +1270,8 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     }
     const conversationId = decodeURIComponent(imageMatch[1])
     const messageId = decodeURIComponent(imageMatch[2])
-    const alternatives = await store.getImageAlternatives(conversationId, messageId, index, accountId).catch((error) => {
+    const service = accountId === botAccountId ? bot?.imageService : undefined
+    const alternatives = await store.getImageAlternatives(conversationId, messageId, index, accountId, service).catch((error) => {
       if (accountId === store.getActiveAccount()?.id) throw error
     })
     if (accountId !== store.getActiveAccount()?.id) sendJson(response, 409, { error: 'Bot 账号已切换，请重新操作' })
@@ -1453,7 +1575,12 @@ function shutdown(): Promise<void> {
       }
     }
     sseClients.clear()
-    const results = await Promise.allSettled([disconnectBot(), serverClosed, ...pendingMessages, ...forwardCacheRequests.values()])
+    const results = await Promise.allSettled([
+      disconnectBot(),
+      serverClosed,
+      ...pendingMessages,
+      ...forwardCacheRequests.values(),
+    ])
     for (const result of results) {
       if (result.status === 'rejected') {
         if (result.reason instanceof AggregateError) errors.push(...result.reason.errors)

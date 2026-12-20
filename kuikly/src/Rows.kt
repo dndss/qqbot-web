@@ -14,6 +14,33 @@ private fun element(tag: String, style: String, text: String? = null): HTMLEleme
 
 private val hues = intArrayOf(209, 174, 218, 281, 13, 196, 234, 343, 161, 32, 263, 201)
 
+// The profile arrives asynchronously. Replace only the pictures, so a status
+// update leaves the scroll position, draft and active media players intact.
+internal object BotAvatar {
+    private const val fallback = "/favicon.svg"
+    private var current: String? = null
+
+    fun update(url: String?) {
+        val source = url ?: fallback
+        if (source == current) return
+        current = source
+        val hosts = document.querySelectorAll("[data-bot-avatar]")
+        for (i in 0 until hosts.length) render(hosts.item(i) as Element)
+    }
+
+    fun render(host: Element) {
+        val image = document.createElement("img") as HTMLImageElement
+        image.alt = ""
+        image.setAttribute("referrerpolicy", "no-referrer")
+        image.addEventListener("error", {
+            if (image.parentNode == host && image.getAttribute("src") != fallback) image.src = fallback
+        })
+        host.textContent = ""
+        host.appendChild(image)
+        image.src = current ?: fallback
+    }
+}
+
 internal fun avatar(node: HTMLElement, name: String?, url: String?) {
     val title = name?.takeIf { it.isNotBlank() } ?: "Q"
     fun fallback() {
@@ -69,8 +96,11 @@ internal fun messageRow(message: dynamic, badges: Array<String>, labels: dynamic
     if (highlight) row.classList.add("message-highlighted")
     row.setAttribute("data-message-id", message.id)
     val icon = element("span", "message-avatar")
-    if (message.direction == "outgoing") icon.setAttribute("aria-label", "机器人")
-    else avatar(icon, message.senderName, message.avatarUrl)
+    if (message.direction == "outgoing") {
+        icon.setAttribute("aria-label", "机器人")
+        icon.setAttribute("data-bot-avatar", "")
+        BotAvatar.render(icon)
+    } else avatar(icon, message.senderName, message.avatarUrl)
     val stack = element("div", "message-stack")
     val meta = element("div", "message-meta")
     meta.appendChild(element("span", "message-sender", message.senderName))

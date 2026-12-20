@@ -44,14 +44,46 @@ export async function createReferenceFixture() {
   messages[447].refMsgIdx = 'index-447'
   messages[448].refMsgIdx = 'missing'
   messages[448].parts = [{ type: 'reply', messageId: 'message-032' }]
-  messages[436].content = '3'
-  messages[436].refMsgIdx = 'TMP-nested'
-  messages[436].quotedMessage = parseReferenceMessage({
+  // 群消息依次引用前一条。第二条能精确定位，第三条只带临时索引和嵌套快照。
+  for (const index of [410, 411, 412]) {
+    const content = '消息' + (index - 409)
+    Object.assign(messages[index], { direction: 'incoming', senderName: '小林同学', content, parts: [{ type: 'text', text: content }] })
+  }
+  messages[410].msgIdx = 'REFIDX_first'
+  messages[411].refMsgIdx = 'REFIDX_first'
+  messages[411].msgIdx = 'REFIDX_second'
+  messages[411].quotedMessage = parseReferenceMessage({
+    message_type: 103,
+    msg_elements: [{ content: '消息1', message_type: 103, msg_idx: 'REFIDX_first' }],
+    parallel_message: { msg_nodes: [{ content: '消息1', message_type: 0 }] },
+  })
+  messages[412].refMsgIdx = 'TMP_nested'
+  messages[412].quotedMessage = parseReferenceMessage({
     message_type: 103,
     msg_elements: [{
-      content: '=== 消息 1 ===\n[消息内容]  2\n[消息类型] 引用消息\n[关联消息]\n--- 第1条 ---\n    [消息内容] 1\n    [消息类型] 引用消息\n',
+      content: '=== 消息 1 ===\n[消息内容]  消息2\n[消息类型] 引用消息\n[关联消息]\n--- 第1条 ---\n    [消息内容] 消息1\n    [消息类型] 引用消息\n',
     }],
-    parallel_message: { msg_nodes: [{ content: '2', message_type: 0 }] },
+    parallel_message: { msg_nodes: [{ content: '消息2', message_type: 0 }] },
+  })
+  messages[413].quotedMessage = parseReferenceMessage({
+    message_type: 103,
+    parallel_message: { msg_nodes: [{ content: '长文本'.repeat(200) + '\n第二行', message_type: 0 }] },
+  })
+  const imageUrl = '/test-markdown-image.svg'
+  messages[414].content = '[图片]'
+  messages[414].parts = [{ type: 'image', url: imageUrl }]
+  messages[415].refMsgIdx = 'index-414'
+  messages[416].content = '111'
+  messages[416].quotedMessage = parseReferenceMessage({
+    message_type: 103, msg_elements: [{ content: '', attachments: [{ content_type: 'image/jpeg', url: 'https://qqbot.ugcimg.cn/fixture.jpg' }] }],
+  })
+  messages[418].content = '333'
+  messages[418].quotedMessage = parseReferenceMessage({
+    message_type: 103, msg_elements: [{ content: [
+      '=== 消息 1 ===', '[消息内容]  111', '[消息类型] 引用消息', '[关联消息]', '--- 第1条 ---',
+      '    [消息类型] 引用消息', '    [附件1] 类型:图片 文件名:photo.jpg 尺寸:640x360 URL:' + imageUrl,
+    ].join('\n') }],
+    parallel_message: { msg_nodes: [{ content: '111' }] },
   })
   messages[437].content = '4'
   messages[437].refMsgIdx = 'TMP-deep'

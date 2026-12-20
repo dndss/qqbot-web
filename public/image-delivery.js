@@ -4,6 +4,7 @@ const RETRY_DELAY = 5 * 60_000
 
 export function createMessageImages({ api, safeMediaUrl, mediaFallback, missingImages }) {
   const images = new Map()
+  const invalidated = new Set()
 
   function discard(key, entry) {
     images.delete(key)
@@ -11,10 +12,12 @@ export function createMessageImages({ api, safeMediaUrl, mediaFallback, missingI
   }
 
   function clear() {
+    invalidated.clear()
     for (const [key, entry] of images) discard(key, entry)
   }
 
   function invalidate(messageId) {
+    invalidated.add(messageId)
     let visible = false
     for (const [key, entry] of images) {
       // A response still in flight must not reintroduce a withdrawn source.
@@ -26,15 +29,21 @@ export function createMessageImages({ api, safeMediaUrl, mediaFallback, missingI
     return visible
   }
 
-  function observe(message) {
+  function observe(message, imageKeyUpdated = false) {
     if (message.direction !== 'incoming' || message.status === 'recalled') return
-    const incoming = message.parts?.filter(part => part.type === 'image' && part.imageInfo) || []
-    if (!incoming.length) return
+    const incoming = message.parts?.filter(part => part.type === 'image' && part.imageOrigin !== 'inline' && part.imageInfo) || []
+    if (!imageKeyUpdated && !incoming.length) return
+    const scene = message.conversationId.split(':', 1)[0]
     // This is only a hint to end the cooldown. The server rechecks scopes and
     // attachment origins before it can offer any replacement URL.
     for (const entry of images.values()) {
       const old = entry.info
-      if (!entry.failedAt || !old) continue
+      if (!entry.failedAt || !old || entry.scene !== scene) continue
+      if (imageKeyUpdated) {
+        if (entry.node.isConnected) entry.refresh()
+        else entry.failedAt = Date.now() - RETRY_DELAY
+        continue
+      }
       if (incoming.some(({ imageInfo: next }) => old.mediaAppId === next.mediaAppId && old.spec === next.spec &&
         (old.fileId === next.fileId || (old.sha1 && old.sha1 === next.sha1 && old.size === next.size)))) {
         if (entry.node.isConnected) entry.retry()
@@ -49,9 +58,11 @@ export function createMessageImages({ api, safeMediaUrl, mediaFallback, missingI
     const key = message && JSON.stringify([accountId, message.conversationId, message.id, index])
     const local = missingImages.has(part.localUrl) ? null : safeMediaUrl(part.localUrl)
     const remote = safeMediaUrl(part.url)
+    const preferred = (!invalidated.has(part.deliverySourceId) && safeMediaUrl(part.deliveryUrl)) || remote
     const previous = images.get(key)
     if (previous) {
-      if (previous.local === local && previous.remote === remote) {
+      if (previous.local === local && previous.remote === remote && previous.preferred === preferred &&
+          previous.deliverySourceId === part.deliverySourceId) {
         container.append(previous.node)
         if (previous.failedAt && Date.now() - previous.failedAt >= RETRY_DELAY) previous.retry()
         return
@@ -83,7 +94,11 @@ export function createMessageImages({ api, safeMediaUrl, mediaFallback, missingI
     link.append(image)
     container.append(link)
 
-    const entry = { id: message?.id, info: part.imageInfo, node: link, retry, local, remote, sources: new Set(), excluded: new Set() }
+    const entry = { id: message?.id, info: part.imageInfo, node: link, retry, local, remote, preferred, sources: new Set(), excluded: new Set() }
+    entry.scene = message?.conversationId?.split(':', 1)[0]
+    entry.refresh = refresh
+    entry.deliverySourceId = part.deliverySourceId
+    if (preferred !== remote && part.deliverySourceId) entry.sources.add(part.deliverySourceId)
     if (key) images.set(key, entry)
     const active = () => !key || images.get(key) === entry
     const tried = new Set()
@@ -96,15 +111,34 @@ export function createMessageImages({ api, safeMediaUrl, mediaFallback, missingI
     }
 
     function retry() {
-      if (!active() || !entry.failedAt) return
+      if (!active() || !entry.failedAt || entry.request) return
       entry.node.replaceWith(link)
       entry.node = link
       entry.failedAt = 0
       entry.sources.clear()
+      if (preferred !== remote && part.deliverySourceId) entry.sources.add(part.deliverySourceId)
       entry.excluded.clear()
       tried.clear()
       candidates = undefined
-      show(remote || local)
+      show(preferred || local)
+    }
+
+    // A new SDK key may arrive in another chat. Ask only for this image's
+    // current candidates, without replaying previously failed downloads.
+    async function refresh() {
+      if (!active() || !entry.failedAt || entry.request || !canLookup()) return
+      const updated = await lookup()
+      if (!active() || !entry.failedAt) return
+      for (const candidate of updated) {
+        const url = safeMediaUrl(candidate.url)
+        if (!url?.startsWith('https:') || tried.has(url)) continue
+        entry.node.replaceWith(link)
+        entry.node = link
+        entry.failedAt = 0
+        if (candidate.sourceMessageId) entry.sources.add(candidate.sourceMessageId)
+        candidates = []
+        return show(url)
+      }
     }
 
     function fail() {
@@ -120,40 +154,50 @@ export function createMessageImages({ api, safeMediaUrl, mediaFallback, missingI
       link.replaceWith(note)
     }
 
+    function canLookup() {
+      return accountId && message?.direction === 'incoming' && part.imageOrigin !== 'inline' && remote && navigator.onLine
+    }
+
+    async function lookup() {
+      const params = new URLSearchParams({ accountId })
+      const path = '/api/conversations/' + encodeURIComponent(message.conversationId) +
+        '/messages/' + encodeURIComponent(message.id) + '/images/' + index + '/alternatives?' + params
+      entry.request = new AbortController()
+      try {
+        const response = await api(path, { signal: entry.request.signal, cache: 'no-store' })
+        const items = Array.isArray(response.alternatives) ? response.alternatives.slice(0, 2) : []
+        return items.filter(candidate => candidate && !entry.excluded.has(candidate.sourceMessageId))
+      } catch {
+        return []
+      } finally {
+        entry.request = null
+      }
+    }
+
     image.addEventListener('error', async () => {
       if (!active() || entry.request || entry.failedAt) return
       if (image.src === local) {
         missingImages.add(part.localUrl)
         entry.local = null
-        if (remote && remote !== local) return show(remote)
+        if (preferred && preferred !== local) return show(preferred)
       }
-      if (!accountId || message?.direction !== 'incoming' || part.imageOrigin === 'inline' ||
-        !remote || !navigator.onLine) return fail()
+      if (remote && !tried.has(remote)) return show(remote)
+      if (!canLookup()) return fail()
       if (!candidates) {
-        const params = new URLSearchParams({ accountId })
-        const path = '/api/conversations/' + encodeURIComponent(message.conversationId) +
-          '/messages/' + encodeURIComponent(message.id) + '/images/' + index + '/alternatives?' + params
-        entry.request = new AbortController()
-        try {
-          const response = await api(path, { signal: entry.request.signal, cache: 'no-store' })
-          candidates = Array.isArray(response.alternatives) ? response.alternatives.slice(0, 2) : []
-        } catch {
-          candidates = []
-        } finally {
-          entry.request = null
-        }
+        candidates = await lookup()
         if (!active()) return
-        candidates = candidates.filter(candidate => candidate && !entry.excluded.has(candidate.sourceMessageId))
-        for (const candidate of candidates) entry.sources.add(candidate.sourceMessageId)
+        for (const candidate of candidates) {
+          if (candidate.sourceMessageId) entry.sources.add(candidate.sourceMessageId)
+        }
       }
-      while (candidates.length) {
+      while (candidates.length && tried.size - Number(tried.has(local)) < 3) {
         const candidate = candidates.shift()
         const url = safeMediaUrl(candidate?.url)
         if (url?.startsWith('https:') && !tried.has(url)) return show(url)
       }
       fail()
     })
-    show(local || remote)
+    show(local || preferred)
   }
 
   window.addEventListener('online', () => {

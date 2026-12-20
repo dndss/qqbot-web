@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { parseImageUrl } from 'qq-official-bot'
+import { ImageService, parseImageUrl } from 'qq-official-bot'
 import { JsonStore } from '../src/store.ts'
 
 const playwright = await import(process.env.PLAYWRIGHT_MODULE
@@ -18,6 +18,7 @@ const directory = await mkdtemp(join(tmpdir(), 'qq-image-browser-'))
 // SDK parser and the store resolve candidates, including nested attachments.
 try {
   const store = new JsonStore(directory)
+  const service = new ImageService()
   await store.initialize()
   const account = await store.saveAccount({ appid: 'browser-test', secret: 'fixture', name: 'Fixture' })
   const status = { state: 'disconnected', account: { id: account.id, name: account.name } }
@@ -38,7 +39,7 @@ try {
         { senderName: '乙', attachments: [{ kind: 'image', ...image(2, 1, 'nested') }] },
       ] },
     ] },
-    image(3, 1, 'unavailable'),
+    { ...image(3, 1, 'unavailable'), deliveryUrl: image(3, 1, 'rotated').url },
   ])
   const replacement = message('replacement', [
     image(1, 1, 'sameFile'), image(1, 2, 'sameContent'), image(2, 2, 'newNested'),
@@ -88,7 +89,7 @@ try {
       assert.equal(url.searchParams.size, 1)
       assert.ok(path.startsWith('/api/conversations/' + encodeURIComponent(conversation.id) + '/'))
       lookups.push(Number(match[2]))
-      const alternatives = await store.getImageAlternatives(conversation.id, match[1], Number(match[2]), account.id)
+      const alternatives = await store.getImageAlternatives(conversation.id, match[1], Number(match[2]), account.id, service)
       if (match[1] === 'delayed') {
         pending.resolve()
         await slow.promise
@@ -112,7 +113,8 @@ try {
     'photo.jpg（未保留本地副本）')
   await row.locator('img[src*="sameContent"]').evaluate(img => img.decode())
   assert.deepEqual(lookups.toSorted(), [0, 3])
-  assert.deepEqual(requests.toSorted(), ['old', 'sameFile', 'sameContent', 'unavailable', 'stillBad', 'lastBad'].sort())
+  assert.deepEqual(requests.toSorted(), ['old', 'sameFile', 'sameContent', 'rotated', 'unavailable', 'stillBad'].sort())
+  assert.ok(requests.indexOf('rotated') < requests.indexOf('unavailable'))
   assert.ok((await row.locator('.message-image-link').getAttribute('href')).includes('sameContent'))
   await row.locator('.message-image').click()
   assert.ok((await page.locator('#lightbox-image').getAttribute('src')).includes('sameContent'))
@@ -138,6 +140,34 @@ try {
   await store.addMessage(conversation, fresh)
   await emit('message', { message: fresh })
   await row.locator('img[src*="fresh"]').evaluate(img => img.decode())
+
+  const broken = message('broken', [image(6, 1, 'expired')])
+  await store.addMessage(conversation, broken)
+  await emit('message', { message: broken })
+  const brokenRow = page.locator('.message-row[data-message-id="broken"]')
+  await brokenRow.locator('.image-retry').waitFor()
+  const beforeRefresh = requests.length
+  const beforeLookups = lookups.length
+  const notify = (conversationId, accountId = account.id) => emit('message', {
+    accountId, imageKeyUpdated: true,
+    message: { ...message('quote', [{ type: 'text', text: '引用图片' }]), conversationId },
+  })
+  await notify('private:another')
+  await notify('group:another', 'other-account')
+  const unchanged = page.waitForResponse(response => response.url().includes('/messages/broken/images/0/alternatives'))
+  await notify('group:another')
+  await (await unchanged).finished()
+  assert.equal(lookups.length, beforeLookups + 1, 'only a matching Bot and scene can prompt a lookup')
+  assert.equal(requests.length, beforeRefresh, 'unchanged candidates do not retry expired URLs')
+  service.observe(image(9, 2, 'anotherGroup').url, 'group:another', 'quote')
+  working.add('anotherGroup')
+  await notify('group:another')
+  const restored = brokenRow.locator('img[src*="anotherGroup"]')
+  await restored.evaluate(img => img.decode())
+  assert.equal(await restored.getAttribute('src'), image(6, 1, 'anotherGroup').url)
+  assert.deepEqual(requests.slice(beforeRefresh), ['anotherGroup'])
+  assert.equal(await row.locator('img[src*="fresh"]').count(), 1)
+  service.clear()
   const delayed = message('delayed', [image(1, 1, 'delayed')])
   await store.addMessage(conversation, delayed)
   await emit('message', { message: delayed })
@@ -149,7 +179,7 @@ try {
   assert.equal(await page.locator('.message-row').count(), 0)
   assert.equal(requests.length, before, 'account reset cancels stale lookup')
   assert.deepEqual(errors, [])
-  console.log('Image delivery passed: direct, nested, retries, preview, cooldown, recall, new image, account switch')
+  console.log('Image delivery passed: direct, nested, retries, preview, cooldown, recall, live key rotation, account switch')
 } finally {
   await browser.close()
   await rm(directory, { recursive: true, force: true })

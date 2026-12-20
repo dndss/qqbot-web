@@ -28,6 +28,8 @@ test('resolves references within the current conversation and preserves contiguo
     assert.equal(page.messages.length, 200)
     assert.equal(page.nextCursor, 'message-250')
     assert.equal(page.messages.find((message) => message.id === 'message-440')?.reference?.id, 'message-030')
+    assert.equal(page.messages.find((message) => message.id === 'message-440')?.reference?.timestamp,
+      (await store.getMessage(conversation.id, 'message-030'))?.timestamp)
     assert.equal(page.messages.find((message) => message.id === 'message-444')?.reference?.status, 'recalled')
     assert.equal((await store.getMessage(conversation.id, 'message-440'))?.reference, undefined)
   })

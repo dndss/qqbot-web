@@ -1,5 +1,5 @@
 import { appendMarkdown } from './markdown.js?v=2'
-import { createMessageImages } from './image-delivery.js?v=1'
+import { createMessageImages } from './image-delivery.js?v=2'
 import { setupQrLogin } from './qr-login.js?v=1'
 
 const startup = document.getElementById('startup')
@@ -32,10 +32,14 @@ const state = {
   referenceNavigationToken: 0,
   locatingReference: false,
   highlightedMessageId: null,
-  expandedReferences: new Set(),
   followLatestMessage: true,
   pendingLatestCount: 0,
   status: { state: 'disconnected', error: '', selfId: null },
+  update: {
+    check: null,
+    checking: false,
+    operation: { state: 'idle', phase: null, message: '', startedAt: null, finishedAt: null },
+  },
   desktopDetailOpen: true,
   replyTarget: null,
   composerFormat: 'text',
@@ -199,10 +203,10 @@ const messageBadgeLabels = {
 }
 
 const mediaTypeRules = {
-  image: { label: '图片', accept: '.png,.jpg', extensions: ['png', 'jpg'], softLimitMb: 20 },
-  video: { label: '视频', accept: '.mp4', extensions: ['mp4'], softLimitMb: 30 },
-  audio: { label: '语音', accept: '.silk', extensions: ['silk'], softLimitMb: 20 },
-  file: { label: '文件', accept: '', extensions: null, softLimitMb: 200 },
+  image: { label: '图片', extensions: ['png', 'jpg'], softLimitMb: 20 },
+  video: { label: '视频', extensions: ['mp4'], softLimitMb: 30 },
+  audio: { label: '语音', extensions: ['silk', 'mp3', 'wav', 'ogg'], softLimitMb: 20 },
+  file: { label: '文件', extensions: null, softLimitMb: 200 },
 }
 
 const mediaHardLimitBytes = 200 * 1024 * 1024
@@ -213,7 +217,12 @@ async function api(path, options = {}) {
     headers: options.body ? { 'Content-Type': 'application/json', ...options.headers } : options.headers,
   })
   const data = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(data.error || `请求失败 (${response.status})`)
+  if (!response.ok) {
+    const error = new Error(data.error || `请求失败 (${response.status})`)
+    error.status = response.status
+    error.data = data
+    throw error
+  }
   return data
 }
 
@@ -264,6 +273,8 @@ function renderForwardAttachment(container, attachment, downloadContext) {
       width: attachment.width,
       height: attachment.height,
       imageInfo: attachment.imageInfo,
+      deliveryUrl: attachment.deliveryUrl,
+      deliverySourceId: attachment.deliverySourceId,
     }, downloadContext)
   } else {
     renderMessagePart(item, {
@@ -303,6 +314,11 @@ function appendForwardText(container, text) {
   container.append(text.slice(start))
 }
 
+// 转发昵称中未闭合的方向控制符会反转后面的标题和预览。
+function forwardLabel(value, fallback) {
+  return value?.replace(/[\u202a-\u202e\u2066-\u2069]/g, '').trim() || fallback
+}
+
 function renderForwardNode(container, node, downloadContext, nested = false) {
   const item = document.createElement('article')
   item.className = nested ? 'forward-node nested' : 'forward-node'
@@ -311,13 +327,21 @@ function renderForwardNode(container, node, downloadContext, nested = false) {
   avatar.setAttribute('aria-hidden', 'true')
   const sender = document.createElement('div')
   sender.className = 'forward-sender'
-  sender.textContent = node.senderName || '匿名消息'
-  renderAvatar(avatar, sender.textContent)
+  sender.textContent = forwardLabel(node.senderName, '匿名消息')
+  renderAvatar(avatar, sender.textContent, node.avatarUrl)
   let hue = 0
   for (const character of sender.textContent) hue = (hue * 31 + character.codePointAt(0)) % 360
   avatar.style.backgroundColor = `hsl(${hue} 40% 40%)`
   const bubble = document.createElement('div')
   bubble.className = 'forward-bubble'
+  for (const quote of node.quotes || []) {
+    const preview = document.createElement('div')
+    preview.className = 'forward-quote'
+    const label = forwardLabel(quote.senderName, '引用消息')
+    const text = quote.senderName ? quote.content : quoteNodeText(quote)
+    setQuotePreview(preview, label, text, undefined, quote.images ?? quoteImages(quote))
+    bubble.append(preview)
+  }
   if (node.content) {
     const content = document.createElement('div')
     content.className = 'forward-content'
@@ -325,6 +349,8 @@ function renderForwardNode(container, node, downloadContext, nested = false) {
     bubble.append(content)
   }
   for (const attachment of node.attachments || []) renderForwardAttachment(bubble, attachment, downloadContext)
+  // 引用快照中的图片不占用当前消息正文的媒体序号。
+  for (const image of node.images || []) messageImages.render(bubble, image)
   if (node.children?.length) {
     const label = document.createElement('div')
     label.className = 'forward-child-label'
@@ -364,16 +390,24 @@ elements.forwardDialog.addEventListener('close', () => {
 })
 
 function showForward(title, nodes, context) {
-  const { message } = context
+  const { message, snapshot } = context
   elements.forwardDialog.dataset.messageId = message.id
   elements.forwardDialogTitle.textContent = title
+  elements.closeForward.setAttribute('aria-label', snapshot ? '关闭引用快照' : '关闭转发记录')
+  elements.forwardList.setAttribute('aria-label', snapshot ? '引用消息列表' : '转发消息列表')
   const time = document.createElement('time')
   time.className = 'date-divider'
-  time.title = '转发消息接收时间'
+  time.title = snapshot ? '当前回复时间' : '转发消息接收时间'
   time.textContent = new Date(message.timestamp).toLocaleString('zh-CN', {
     year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
   })
   elements.forwardList.replaceChildren(time)
+  if (snapshot?.truncated) {
+    const note = document.createElement('div')
+    note.className = 'forward-child-label'
+    note.textContent = '引用内容过长，仅展示已保存的部分'
+    elements.forwardList.append(note)
+  }
   for (const node of nodes) renderForwardNode(elements.forwardList, node, context)
   elements.forwardDialog.showModal()
   elements.forwardList.scrollTop = 0
@@ -401,14 +435,14 @@ function renderForwardMessage(container, part, downloadContext) {
   card.setAttribute('aria-haspopup', 'dialog')
   const title = document.createElement('strong')
   title.className = 'forward-title'
-  title.textContent = part.title || '转发的聊天记录'
+  title.textContent = forwardLabel(part.title, '转发的聊天记录')
   card.append(title)
   for (const node of nodes.slice(0, 4)) {
     const line = document.createElement('span')
     line.className = 'forward-preview'
     const summary = node.content?.trim() || node.attachments?.map((item) => `[${item.rawType || '附件'}]`).join('') ||
       (node.children?.length ? '[聊天记录]' : '[空消息]')
-    line.textContent = `${node.senderName || '匿名消息'}：${summary.slice(0, 120)}`
+    line.textContent = `${forwardLabel(node.senderName, '匿名消息')}：${summary.slice(0, 120)}`
     card.append(line)
   }
   const count = document.createElement('span')
@@ -842,7 +876,7 @@ function updateComposerMode() {
     return
   }
   const rule = mediaTypeRules[state.pendingMediaType]
-  elements.mediaFile.accept = rule.accept
+  elements.mediaFile.accept = rule.extensions?.map(ext => '.' + ext).join(',') ?? ''
   elements.mediaUrlLabel.textContent = `${rule.label} URL`
   if (textWithImage) {
     elements.messageInput.placeholder = '添加图片说明'
@@ -1121,6 +1155,7 @@ function renderStatus() {
   elements.statusDetail.textContent = detail
   elements.connectionInfo.title = detail
   elements.profileButton.dataset.state = state.status.state
+  workbench.botAvatar(safeMediaUrl(state.status.account?.avatarUrl))
   const online = state.status.state === 'connected'
   elements.welcomeHint.textContent = online
     ? '机器人已连接，选择左侧会话开始聊天。'
@@ -1175,7 +1210,6 @@ function applyAccountSnapshot(snapshot) {
   state.referenceNavigationToken += 1
   state.locatingReference = false
   state.highlightedMessageId = null
-  state.expandedReferences.clear()
   state.pendingLatestCount = 0
   clearTimeout(focusReferencedMessage.timer)
   closeMobileChat()
@@ -1238,81 +1272,122 @@ function findReferencedMessage(message, indexes = messageReferenceIndexes()) {
   return target?.id !== message.id ? target : undefined
 }
 
-function renderReferenceContents(container, message) {
-  renderReferenceSnapshot(container, message.quotedMessage)
-  if (!container.childElementCount && (message.refMsgIdx || message.parts?.some((part) => part.type === 'reply'))) {
-    const missing = document.createElement('div')
-    missing.className = 'message-quote-content'
-    missing.textContent = '原消息未保存在当前会话中'
-    container.append(missing)
-  }
-}
+const quoteTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 
-function renderReferenceSnapshot(container, snapshot, depth = 0) {
-  if (!snapshot || depth >= 16) return
-  for (const value of snapshot.nodes || []) {
-    const node = document.createElement('div')
-    node.className = 'message-quote-node'
-    const content = document.createElement('div')
-    content.className = 'message-quote-content'
-    content.textContent = value.content
-    node.append(content)
-    if (value.children?.length) {
-      const children = document.createElement('div')
-      children.className = 'message-quote-children'
-      renderReferenceSnapshot(children, { nodes: value.children }, depth + 1)
-      node.append(children)
+function setQuotePreview(preview, label, text, timestamp, images = []) {
+  const header = document.createElement('span')
+  header.className = 'message-quote-header'
+  const sender = document.createElement('span')
+  sender.className = 'message-quote-label'
+  sender.textContent = label
+  header.append(sender)
+  if (Number.isFinite(timestamp)) {
+    const time = document.createElement('time')
+    time.dateTime = new Date(timestamp).toISOString()
+    time.textContent = quoteTime.format(timestamp)
+    header.append(time)
+  }
+  preview.append(header)
+  if (images.length) {
+    const gallery = document.createElement('span')
+    gallery.className = 'message-quote-images'
+    for (const image of images.slice(0, 3)) {
+      const urls = [...new Set([image.localUrl, image.deliveryUrl, image.url].map(safeMediaUrl).filter(Boolean))]
+      const thumb = document.createElement('img')
+      thumb.alt = '图片'
+      thumb.loading = 'lazy'
+      thumb.referrerPolicy = 'no-referrer'
+      const load = () => {
+        if (urls.length) thumb.src = urls.shift()
+        else thumb.replaceWith('[图片暂不可用]')
+      }
+      thumb.addEventListener('error', load)
+      gallery.append(thumb)
+      load()
     }
-    container.append(node)
+    if (images.length > 3) gallery.append('+' + (images.length - 3))
+    preview.append(gallery)
   }
-  if (snapshot.raw) {
-    const raw = document.createElement('div')
-    raw.className = 'message-quote-content'
-    raw.textContent = snapshot.raw
-    container.append(raw)
-  }
-  if (snapshot.truncated) {
-    const note = document.createElement('div')
-    note.className = 'message-quote-note'
-    note.textContent = '引用内容过长，仅展示部分'
-    container.append(note)
+  if (text && !(images.length && /^(?:\[图片\])+$/.test(text))) {
+    const excerpt = document.createElement('span')
+    excerpt.className = 'message-quote-excerpt'
+    excerpt.textContent = text
+    preview.append(excerpt)
   }
 }
 
-function renderMessageReference(stack, message, indexes) {
+function quoteNodeText(node) {
+  const text = typeof node?.content === 'string' ? node.content.trim() : ''
+  if (text) return text
+  if (node?.attachments?.length) return node.attachments.filter(item => item.type !== 'image')
+    .map(item => '[' + (item.raw_type || '附件') + ']').join('')
+  return '[引用内容暂不可用]'
+}
+
+function quoteImages(node) {
+  return (node?.attachments || []).filter(item => item.type === 'image')
+}
+
+function showReferenceSnapshot(message) {
+  const snapshot = message.quotedMessage
+  const records = []
+  // SDK 的子节点是更早的引用。先展示原文，再展示引用它的回复，保留每条分支的直接引用。
+  function visit(nodes, depth = 0) {
+    if (!Array.isArray(nodes) || depth >= 16) return []
+    return nodes.map(node => {
+      const quotes = visit(node?.children, depth + 1)
+      const record = { senderName: quotes.length ? '引用消息' : '原消息', content: quoteNodeText(node), images: quoteImages(node), quotes }
+      records.push(record)
+      return record
+    })
+  }
+  const quotes = visit(snapshot.nodes)
+  if (snapshot.raw && !/\[附件\d+\]|[?&]rkey=|^=== 消息 \d+ ===/im.test(snapshot.raw)) {
+    const raw = { senderName: '引用原文', content: snapshot.raw }
+    records.push(raw)
+    quotes.push(raw)
+  }
+  if (!quotes.length) records.push({ senderName: '原消息', content: '[引用内容暂不可用]' })
+  const images = message.parts?.filter(part => part.type === 'image') || []
+  const content = images.length && /^(?:\[图片\])+$/.test(message.content) ? '' : message.content
+  records.push({ senderName: message.senderName, avatarUrl: message.avatarUrl, content, images, quotes })
+  showForward('引用消息的聊天记录', records, { message, snapshot })
+}
+
+function renderMessageReference(bubble, message, indexes) {
   const quoted = findReferencedMessage(message, indexes) || message.reference
   if (quoted) {
     const preview = document.createElement('button')
     preview.type = 'button'
     preview.className = 'message-quote message-quote-preview message-quote-linked'
-    preview.textContent = `${quoted.senderName}：${quoted.status === 'recalled' ? '[消息已撤回]' : quoted.content}`
+    const text = quoted.status === 'recalled' ? '[消息已撤回]' : quoted.content
+    const images = quoted.status === 'recalled' ? [] : quoted.parts?.filter(part => part.type === 'image')
+      ?? (quoted.image ? [quoted.image] : [])
+    setQuotePreview(preview, quoted.senderName, text, quoted.timestamp, images)
     preview.title = '定位原消息'
     preview.addEventListener('click', () => void locateReferencedMessage(message, preview))
-    stack.append(preview)
+    bubble.append(preview)
     return
   }
-  const details = document.createElement('details')
-  details.className = 'message-quote'
-  details.open = state.expandedReferences.has(message.id)
-  const summary = document.createElement('summary')
-  summary.className = 'message-quote-preview'
-  summary.textContent = '引用消息'
-  const contents = document.createElement('div')
-  contents.className = 'message-quote-details'
-  details.append(summary, contents)
-  const populate = () => {
-    if (!contents.childElementCount) renderReferenceContents(contents, message)
+  // TMP_ 等索引无法定位原消息，只预览 SDK 快照的直接引用，不根据文本猜测发送者。
+  const snapshot = message.quotedMessage
+  const hasNodes = Array.isArray(snapshot?.nodes) && snapshot.nodes.length > 0
+  if (!hasNodes && !snapshot?.raw && !snapshot?.truncated) {
+    const missing = document.createElement('div')
+    missing.className = 'message-quote message-quote-missing'
+    missing.textContent = '原消息未保存在当前会话中'
+    bubble.append(missing)
+    return
   }
-  if (details.open) populate()
-  details.addEventListener('toggle', () => {
-    if (details.open) {
-      state.expandedReferences.add(message.id)
-      populate()
-    } else {
-      state.expandedReferences.delete(message.id)
-    }
-  })
-  stack.append(details)
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.className = 'message-quote message-quote-preview message-quote-snapshot'
+  button.setAttribute('aria-haspopup', 'dialog')
+  button.setAttribute('aria-controls', 'forward-dialog')
+  const first = snapshot.nodes?.[0]
+  setQuotePreview(button, '查看引用快照', first ? quoteNodeText(first) : '', undefined, quoteImages(first))
+  button.addEventListener('click', () => showReferenceSnapshot(message))
+  bubble.append(button)
 }
 
 function focusReferencedMessage(messageId) {
@@ -1414,12 +1489,17 @@ function renderMessages(options = {}) {
       selectedTextBeforeMenu = undefined
       openMessageMenu(event, message, moreButton, selectedText)
     })
-    renderMessageContent(bubble, message)
-    bubble.addEventListener('contextmenu', (event) => openMessageMenu(event, message))
     const replyId = message.parts?.find((part) => part.type === 'reply' && part.messageId)?.messageId
+    let body = bubble
     if ((message.refMsgIdx || replyId || message.quotedMessage || message.reference) && message.status !== 'recalled') {
-      renderMessageReference(stack, message, referenceIndexes)
+      bubble.classList.add('has-quote')
+      renderMessageReference(bubble, message, referenceIndexes)
+      body = document.createElement('div')
+      body.className = 'message-body'
+      bubble.append(body)
     }
+    renderMessageContent(body, message)
+    bubble.addEventListener('contextmenu', (event) => openMessageMenu(event, message))
     stack.append(bubble)
     const uploadStatus = uploadStatusText(message)
     if (uploadStatus) {
@@ -1668,7 +1748,6 @@ async function selectConversation(id) {
   state.referenceNavigationToken += 1
   state.locatingReference = false
   state.highlightedMessageId = null
-  state.expandedReferences.clear()
   state.pendingLatestCount = 0
   clearTimeout(focusReferencedMessage.timer)
   const isCurrent = () => state.selectedId === id && state.messageLoadToken === loadToken
@@ -1804,6 +1883,118 @@ function showToast(message, isError = false) {
   showToast.timer = setTimeout(() => { elements.toast.className = 'toast' }, 2800)
 }
 
+function updateCheckDetail(result) {
+  if (!result) return ''
+  const details = []
+  if (result.branch) details.push(`${result.branch}${result.upstream ? ` ← ${result.upstream}` : ''}`)
+  if (result.localCommit || result.remoteCommit) details.push(`${result.localCommit || '?'} → ${result.remoteCommit || '?'}`)
+  if (result.dirty) details.push('当前工作区有未提交修改')
+  return details.join(' · ')
+}
+
+function renderUpdateControls() {
+  const check = state.update.check
+  const operation = state.update.operation
+  const running = operation.state === 'running' || state.update.checking
+  const available = Boolean(check?.ok && check.canUpdate)
+  elements.checkUpdateButton.disabled = running
+  elements.applyUpdateButton.disabled = running || !available
+  if (operation.state === 'running') {
+    elements.updateState.textContent = operation.message || '更新中…'
+    elements.updateState.className = 'update-state'
+    elements.updateDetail.textContent = updateCheckDetail(check)
+    return
+  }
+  if (state.update.checking) {
+    elements.updateState.textContent = '检查中…'
+    elements.updateState.className = 'update-state'
+    return
+  }
+  if (!check) {
+    elements.updateState.textContent = '尚未检查'
+    elements.updateState.className = 'update-state'
+    return
+  }
+  elements.updateState.textContent = check.ok ? (available ? `有 ${check.behind} 个更新` : '已是最新') : '检查失败'
+  elements.updateState.className = `update-state ${available ? 'available' : check.ok ? '' : 'error'}`
+  elements.updateDetail.textContent = [check.message, updateCheckDetail(check)].filter(Boolean).join(' · ')
+}
+
+function renderUpdateLog(result) {
+  if (!result?.steps?.length) {
+    elements.updateLog.classList.add('hidden')
+    elements.updateLog.textContent = ''
+    return
+  }
+  elements.updateLog.classList.remove('hidden')
+  elements.updateLog.textContent = result.steps.map((step) => {
+    const label = step.name === 'git-pull' ? 'git pull --ff-only' : 'pnpm install'
+    return `[${step.ok ? '完成' : '失败'}] ${label}\n${step.output || '没有输出。'}`
+  }).join('\n\n')
+}
+
+async function refreshUpdateInfo(showError = true) {
+  if (state.update.checking || state.update.operation.state === 'running') return
+  state.update.checking = true
+  renderUpdateControls()
+  try {
+    state.update.check = await api('/api/update/check')
+    renderUpdateLog(null)
+  } catch (error) {
+    state.update.check = { ok: false, canUpdate: false, message: error.message }
+    if (showError) showToast(error.message, true)
+  } finally {
+    state.update.checking = false
+    renderUpdateControls()
+  }
+}
+
+async function runManualUpdate() {
+  if (state.update.operation.state === 'running') return
+  if (!state.update.check?.canUpdate) {
+    await refreshUpdateInfo()
+    if (!state.update.check?.canUpdate) return
+  }
+  const check = state.update.check
+  const warning = check.dirty ? '\n\n当前工作区有未提交修改，Git 可能拒绝拉取。' : ''
+  if (!window.confirm(`将执行 git pull --ff-only 和 pnpm install。${warning}\n\n继续更新吗？`)) return
+  state.update.operation = { state: 'running', phase: 'git-pull', message: '正在更新…', startedAt: Date.now(), finishedAt: null }
+  renderUpdateControls()
+  try {
+    const result = await api('/api/update', { method: 'POST' })
+    state.update.operation = {
+      ...state.update.operation,
+      state: result.ok ? 'completed' : 'failed',
+      message: result.message,
+      finishedAt: result.finishedAt,
+    }
+    renderUpdateLog(result)
+    if (result.ok) {
+      showToast('更新完成，请重启 Web 服务')
+      state.update.check = null
+    } else {
+      showToast(result.message || '更新失败', true)
+    }
+  } catch (error) {
+    if (error.status === 409 && error.data?.status) {
+      state.update.operation = error.data.status
+      renderUpdateControls()
+      showToast(error.message, true)
+      return
+    }
+    if (error.data) renderUpdateLog(error.data)
+    state.update.operation = { ...state.update.operation, state: 'failed', message: error.message, finishedAt: Date.now() }
+    showToast(error.message, true)
+  } finally {
+    renderUpdateControls()
+  }
+}
+
+elements.checkUpdateButton.addEventListener('click', () => { void refreshUpdateInfo() })
+elements.applyUpdateButton.addEventListener('click', () => { void runManualUpdate() })
+
+renderUpdateControls()
+
 const selectLoginMethod = setupQrLogin(elements, {
   onSaved: applyAccountSnapshot,
   onConnected(status) {
@@ -1834,6 +2025,7 @@ async function openSettings(mode = 'edit', qr = false) {
       : '授权后自动保存并连接机器人。已有账号将保留原名称和聊天记录。'
     elements.settingsDialog.showModal()
     selectLoginMethod(qr)
+    void refreshUpdateInfo(false)
   } catch (error) {
     showToast(error.message, true)
   }
@@ -1899,7 +2091,7 @@ async function connect() {
   try {
     state.status = await api('/api/connect', { method: 'POST' })
   } catch (error) {
-    state.status = { state: 'error', error: error.message, selfId: null }
+    state.status = { ...state.status, state: 'error', error: error.message, selfId: null }
     throw error
   } finally {
     renderStatus()
@@ -2437,14 +2629,20 @@ eventSource.addEventListener('status', (event) => {
   state.status = JSON.parse(event.data)
   renderStatus()
 })
+eventSource.addEventListener('update', (event) => {
+  state.update.operation = JSON.parse(event.data)
+  renderUpdateControls()
+})
 eventSource.addEventListener('message', async (event) => {
-  const { message } = JSON.parse(event.data)
+  const { message, accountId, imageKeyUpdated } = JSON.parse(event.data)
+  if (accountId && accountId !== state.status.account?.id) return
   const loadToken = state.messageLoadToken
   const selected = message.conversationId === state.selectedId
   const shouldFollowLatest = state.followLatestMessage || isMessageListNearBottom()
-  if (selected && !state.messages.some((item) => item.id === message.id)) {
+  const isNew = selected && !state.messages.some((item) => item.id === message.id)
+  if (isNew || (!selected && imageKeyUpdated)) messageImages.observe(message, imageKeyUpdated)
+  if (isNew) {
     state.messages.push(message)
-    messageImages.observe(message)
     if (message.direction === 'incoming' && !shouldFollowLatest && isChatVisible()) state.pendingLatestCount += 1
   }
   try {
@@ -2488,16 +2686,24 @@ eventSource.addEventListener('reset', (event) => {
   applyAccountSnapshot(JSON.parse(event.data))
 })
 
+const initialStatus = state.status
 Promise.all([api('/api/status'), api('/api/accounts'), api('/api/conversations')])
   .then(([status, accounts, conversations]) => {
-    state.status = status
+    // A live status (including a newly fetched avatar) may arrive while history loads.
+    if (state.status === initialStatus) state.status = status
     state.accounts = accounts
     state.conversations = conversations
     renderStatus()
     renderAccounts()
     renderConversations()
     renderSelectedConversation()
+    renderUpdateControls()
   })
   .catch((error) => showToast(error.message, true))
+
+api('/api/update/status').then((operation) => {
+  state.update.operation = operation
+  renderUpdateControls()
+}).catch(() => undefined)
 
 updateComposerMode()
