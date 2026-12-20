@@ -2,6 +2,9 @@ import { spawn } from 'node:child_process'
 
 const commandTimeout = 10 * 60_000
 const outputLimit = 512 * 1024
+const updateRemote = 'origin'
+const updateBranch = 'main'
+const updateRef = `refs/remotes/${updateRemote}/${updateBranch}`
 
 export interface UpdateCommandResult {
   command: string
@@ -141,36 +144,19 @@ export async function checkForUpdates(cwd: string): Promise<UpdateCheckResult> {
 
   const branchResult = await runUpdateCommand('git', ['branch', '--show-current'], cwd)
   const branch = branchResult.code === 0 ? branchResult.stdout.trim() || null : null
-  const upstreamResult = await runUpdateCommand('git', ['rev-parse', '--abbrev-ref', '@{upstream}'], cwd)
-  const upstream = upstreamResult.code === 0 ? upstreamResult.stdout.trim() || null : null
-  if (!upstream) {
-    const [local, status] = await Promise.all([
-      runUpdateCommand('git', ['rev-parse', '--short', 'HEAD'], cwd),
-      runUpdateCommand('git', ['status', '--porcelain=v1'], cwd),
-    ])
-    return {
-      ...failedCheck(checkedAt, '当前分支没有远程跟踪分支，无法检查更新。'),
-      branch,
-      localCommit: local.code === 0 ? local.stdout.trim() || null : null,
-      dirty: status.code === 0 && status.stdout.trim().length > 0,
-      message: '当前分支没有远程跟踪分支，无法检查更新。',
-      error: undefined,
-    }
-  }
-
-  const fetch = await runUpdateCommand('git', ['fetch', '--prune', '--quiet'], cwd)
+  const fetch = await runUpdateCommand('git', ['fetch', '--quiet', updateRemote, `${updateBranch}:${updateRef}`], cwd)
   if (fetch.code !== 0) {
     return {
-      ...failedCheck(checkedAt, `获取远程更新失败：${commandOutput(fetch) || 'git fetch 失败'}`),
+      ...failedCheck(checkedAt, `获取 GitHub ${updateBranch} 更新失败：${commandOutput(fetch) || 'git fetch 失败'}`),
       branch,
-      upstream,
+      upstream: `${updateRemote}/${updateBranch}`,
     }
   }
 
   const [comparison, local, remote, status] = await Promise.all([
-    runUpdateCommand('git', ['rev-list', '--left-right', '--count', 'HEAD...@{upstream}'], cwd),
+    runUpdateCommand('git', ['rev-list', '--left-right', '--count', `HEAD...${updateRef}`], cwd),
     runUpdateCommand('git', ['rev-parse', '--short', 'HEAD'], cwd),
-    runUpdateCommand('git', ['rev-parse', '--short', '@{upstream}'], cwd),
+    runUpdateCommand('git', ['rev-parse', '--short', updateRef], cwd),
     runUpdateCommand('git', ['status', '--porcelain=v1'], cwd),
   ])
   const counts = comparison.code === 0 ? parseAheadBehind(comparison.stdout) : null
@@ -178,7 +164,7 @@ export async function checkForUpdates(cwd: string): Promise<UpdateCheckResult> {
     return {
       ...failedCheck(checkedAt, `无法比较本地和远程版本：${commandOutput(comparison) || 'git rev-list 失败'}`),
       branch,
-      upstream,
+      upstream: `${updateRemote}/${updateBranch}`,
     }
   }
   const dirty = status.code === 0 && status.stdout.trim().length > 0
@@ -187,7 +173,7 @@ export async function checkForUpdates(cwd: string): Promise<UpdateCheckResult> {
     ok: true,
     checkedAt,
     branch,
-    upstream,
+    upstream: `${updateRemote}/${updateBranch}`,
     localCommit: local.code === 0 ? local.stdout.trim() || null : null,
     remoteCommit: remote.code === 0 ? remote.stdout.trim() || null : null,
     ahead: counts.ahead,
@@ -215,9 +201,9 @@ function makeStep(name: UpdateStep['name'], result: UpdateCommandResult): Update
 
 export async function performUpdate(cwd: string, onProgress?: (progress: UpdateProgress) => void): Promise<UpdateResult> {
   const startedAt = Date.now()
-  onProgress?.({ phase: 'git-pull', message: '正在拉取 Git 更新…' })
+  onProgress?.({ phase: 'git-pull', message: `正在拉取 GitHub ${updateBranch} 更新…` })
   // Fast-forward only keeps a manual update from creating an unexpected merge commit.
-  const pull = makeStep('git-pull', await runUpdateCommand('git', ['pull', '--ff-only'], cwd))
+  const pull = makeStep('git-pull', await runUpdateCommand('git', ['pull', '--ff-only', updateRemote, updateBranch], cwd))
   const steps = [pull]
   if (!pull.ok) {
     return {

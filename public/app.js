@@ -1928,7 +1928,7 @@ function renderUpdateLog(result) {
   }
   elements.updateLog.classList.remove('hidden')
   elements.updateLog.textContent = result.steps.map((step) => {
-    const label = step.name === 'git-pull' ? 'git pull --ff-only' : 'pnpm install'
+    const label = step.name === 'git-pull' ? 'git pull --ff-only origin main' : 'pnpm install'
     return `[${step.ok ? '完成' : '失败'}] ${label}\n${step.output || '没有输出。'}`
   }).join('\n\n')
 }
@@ -1957,7 +1957,7 @@ async function runManualUpdate() {
   }
   const check = state.update.check
   const warning = check.dirty ? '\n\n当前工作区有未提交修改，Git 可能拒绝拉取。' : ''
-  if (!window.confirm(`将执行 git pull --ff-only 和 pnpm install。${warning}\n\n继续更新吗？`)) return
+  if (!window.confirm(`将执行 git pull --ff-only origin main 和 pnpm install。${warning}\n\n继续更新吗？`)) return
   state.update.operation = { state: 'running', phase: 'git-pull', message: '正在更新…', startedAt: Date.now(), finishedAt: null }
   renderUpdateControls()
   try {
