@@ -25,7 +25,6 @@ class Bot extends client_1.Client {
         this.botService = new services_1.BotService(this.request);
         this.groupService = new services_1.GroupService(this.request);
         this.materialService = new services_1.MaterialService(this.request);
-        this.imageService = new services_1.ImageService();
         this.userService = new services_1.UserService(this.request);
         // 获取基础URL
         this.messageService = new services_1.MessageService(this.request, this.config.appid);
@@ -736,12 +735,7 @@ class Bot extends client_1.Client {
         return this;
     }
     async stop() {
-        try {
-            await this.sessionManager.stop();
-        }
-        finally {
-            this.imageService.clear();
-        }
+        await this.sessionManager.stop();
     }
 }
 exports.Bot = Bot;

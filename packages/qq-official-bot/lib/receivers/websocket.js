@@ -134,7 +134,7 @@ class WebSocketReceiver extends base_1.BaseReceiver {
             this.session.getBot().logger.debug('[WebSocketReceiver] WebSocket连接已建立');
         });
         ws.on('message', async (data) => {
-            if (!isCurrent() || ws.readyState !== ws_1.WebSocket.OPEN)
+            if (!isCurrent())
                 return;
             await this.handleMessage(data);
         });
@@ -155,7 +155,6 @@ class WebSocketReceiver extends base_1.BaseReceiver {
     async handleMessage(data) {
         if (!this.session)
             return;
-        const ws = this.handler.ws;
         try {
             const packet = (0, object_1.toObject)(data);
             const summary = packet.t === 'GROUP_JOIN_REQUEST' ? packet.t : data;
@@ -181,9 +180,6 @@ class WebSocketReceiver extends base_1.BaseReceiver {
             }
         }
         catch (error) {
-            // 鉴权或恢复连接的写入回调可能晚于旧连接的关闭事件。
-            if (ws !== this.handler.ws || (ws && ws.readyState !== ws_1.WebSocket.OPEN))
-                return;
             this.session.getBot().logger.error(`[WebSocketReceiver] 处理消息失败: ${error.message}`);
             this.emitError(error);
         }
@@ -231,7 +227,6 @@ class WebSocketReceiver extends base_1.BaseReceiver {
         if (!this.session)
             return;
         this.session.getBot().logger.info(`[WebSocketReceiver] 服务端要求重连`);
-        this.stopHeartbeat();
         this.handler.ws?.close(4009);
     }
     /**
@@ -243,7 +238,6 @@ class WebSocketReceiver extends base_1.BaseReceiver {
         this.session.getBot().logger.error(`[WebSocketReceiver] 连接失败，无效的会话`);
         this.session.updateSessionRecord({ sessionID: "", seq: 0 });
         this.isReconnect = false;
-        this.stopHeartbeat();
         this.handler.ws?.close(4000, "Invalid Session");
     }
     /**
@@ -334,61 +328,46 @@ class WebSocketReceiver extends base_1.BaseReceiver {
     startHeartbeat() {
         this.sendHeartbeat();
     }
-    // close() 只会发起关闭握手，必须在等待 close 事件前取消心跳。
-    stopHeartbeat() {
-        this.isClosed = true;
-        this.clearTimers();
-    }
     /**
      * 发送心跳
      */
     sendHeartbeat() {
         if (!this.session || this.isClosed)
             return;
-        this.clearTimers();
-        const ws = this.handler.ws;
-        if (!ws || ws.readyState !== ws_1.WebSocket.OPEN)
-            return;
-        // 延迟到达的写入错误和定时器只能处理发出本次心跳的连接。
-        const isCurrent = () => !this.isClosed && this.handler.ws === ws;
-        const fail = (message, reason) => {
-            if (!isCurrent())
-                return;
-            this.stopHeartbeat();
-            if (ws.readyState !== ws_1.WebSocket.OPEN)
-                return;
-            this.session.getBot().logger.error(`[WebSocketReceiver] ${message}`);
-            ws.close(4000, reason);
-        };
+        if (this.heartbeatTimer) {
+            clearTimeout(this.heartbeatTimer);
+        }
+        if (this.heartbeatTimeoutTimer) {
+            clearTimeout(this.heartbeatTimeoutTimer);
+        }
         this.session.getBot().logger.debug(`[WebSocketReceiver] 发送心跳`);
-        void this.sendMessage({
+        this.sendMessage({
             op: constants_1.OpCode.HEARTBEAT,
             d: this.session.sessionRecord?.seq || null
-        }).catch(error => fail(`心跳发送失败: ${error.message}`, 'Heartbeat send failed'));
-        // 写入尚未完成时也要检测超时，重连统一交给 close 事件处理。
+        });
+        // 设置心跳超时检测
         this.heartbeatTimeoutTimer = setTimeout(() => {
-            fail('心跳超时，连接可能已断开', 'Heartbeat timeout');
+            if (this.session) {
+                this.session.getBot().logger.error('[WebSocketReceiver] 心跳超时，连接可能已断开');
+                this.handler.ws?.close(4000, 'Heartbeat timeout');
+            }
         }, 5000);
-        this.heartbeatTimer = setTimeout(() => {
-            if (isCurrent())
-                this.sendHeartbeat();
-        }, this.heartbeatInterval);
+        if (!this.isClosed) {
+            this.heartbeatTimer = setTimeout(() => this.sendHeartbeat(), this.heartbeatInterval);
+        }
     }
     /**
      * 发送消息到WebSocket
      */
     async sendMessage(data) {
-        const ws = this.handler.ws;
-        if (!ws || ws.readyState !== ws_1.WebSocket.OPEN) {
+        if (!this.handler.ws || this.handler.ws.readyState !== ws_1.WebSocket.OPEN) {
             throw new Error('WebSocket connection not available');
         }
         if (this.session) {
             this.session.getBot().logger.debug('[WebSocketReceiver] 发送消息', data);
         }
         const message = typeof data === "object" ? JSON.stringify(data) : data;
-        return new Promise((resolve, reject) => {
-            ws.send(message, error => error ? reject(error) : resolve());
-        });
+        this.handler.ws.send(message);
     }
     /**
      * 处理WebSocket错误
@@ -401,7 +380,7 @@ class WebSocketReceiver extends base_1.BaseReceiver {
             stack: error.stack,
             retryCount: this.retryCount
         });
-        this.stopHeartbeat();
+        this.clearTimers();
         this.emitError(error);
         // 根据错误类型决定是否重连
         if (error.message.includes('ECONNREFUSED') || error.message.includes('ENOTFOUND')) {
@@ -415,7 +394,8 @@ class WebSocketReceiver extends base_1.BaseReceiver {
     handleWebSocketClose(code, reason) {
         if (!this.session)
             return;
-        this.stopHeartbeat();
+        this.isClosed = true;
+        this.clearTimers();
         let hasInternalReconnect = false;
         if (this.session.userClose) {
             this.session.getBot().logger.info('[WebSocketReceiver] 用户主动关闭连接');
@@ -486,7 +466,8 @@ class WebSocketReceiver extends base_1.BaseReceiver {
      * 断开连接
      */
     async disconnect() {
-        this.stopHeartbeat();
+        this.isClosed = true;
+        this.clearTimers();
         const ws = this.handler.ws;
         this.handler.ws = undefined;
         if (!ws || ws.readyState === ws_1.WebSocket.CLOSED)
