@@ -32,7 +32,7 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateStep {
-  name: 'git-pull' | 'pnpm-install'
+  name: 'git-pull' | 'pnpm-install' | 'ensure-sdk'
   command: string
   ok: boolean
   code: number
@@ -49,7 +49,7 @@ export interface UpdateResult {
 }
 
 export interface UpdateProgress {
-  phase: 'git-pull' | 'pnpm-install'
+  phase: UpdateStep['name']
   message: string
 }
 
@@ -218,11 +218,17 @@ export async function performUpdate(cwd: string, onProgress?: (progress: UpdateP
   onProgress?.({ phase: 'pnpm-install', message: '正在安装 pnpm 依赖…' })
   const install = makeStep('pnpm-install', await runUpdateCommand('pnpm', ['install'], cwd))
   steps.push(install)
+  if (install.ok) {
+    onProgress?.({ phase: 'ensure-sdk', message: '正在核对内置 SDK…' })
+    steps.push(makeStep('ensure-sdk', await runUpdateCommand(process.execPath, ['scripts/ensure-sdk.mjs'], cwd)))
+  }
+  const ok = steps.every(step => step.ok)
   return {
-    ok: install.ok,
+    ok,
     startedAt,
     finishedAt: Date.now(),
     steps,
-    message: install.ok ? '更新完成，请重启 Web 服务使新代码生效。' : '依赖安装失败，请查看更新日志。',
+    message: ok ? '更新完成，请重启 Web 服务使新代码生效。'
+      : install.ok ? '内置 SDK 刷新失败，请查看更新日志。' : '依赖安装失败，请查看更新日志。',
   }
 }

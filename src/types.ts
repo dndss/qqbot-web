@@ -1,4 +1,4 @@
-import type { QQImageInfo, ReferenceMessageData, ReferenceMessageNode } from 'qq-official-bot'
+import type { Message, QQImageInfo, ReferenceMessageData, ReferenceMessageNode } from 'qq-official-bot'
 
 export type ConversationType = 'private' | 'group'
 export type SenderRole = 'owner' | 'admin'
@@ -38,6 +38,7 @@ export interface ForwardMessagePart {
 
 export type MessagePart =
   | { type: 'text'; text: string }
+  | { type: 'nudge'; from: string; action: string; to: string }
   | { type: 'markdown'; text: string }
   | {
       type: 'image'
@@ -158,7 +159,7 @@ export interface MessagePage {
   missingImages?: string[]
 }
 
-export interface IncomingMessageLike {
+export interface IncomingMessageLike extends Pick<Message, 'raw_message_type' | 'nudge'> {
   message_type: 'private' | 'group'
   sub_type?: string
   user_id?: string

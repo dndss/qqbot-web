@@ -7,6 +7,7 @@
 - 支持用手机 QQ 扫码授权机器人，也可手动填写 AppID 和 App Secret
 - WebSocket 连接 QQ 官方网关
 - 接收群聊和 C2C 私聊消息
+- 群聊和好友私聊收到戳一戳（SDK `raw_message_type === 104`）时，聊天区居中显示双方和动作，会话预览与历史记录同步保留。目标是当前机器人时显示“你”。
 - 电脑端支持左侧导航、会话列表、聊天和可收起的详情栏。手机端使用底部导航，聊天、详情页可逐级返回。
 - 「消息」按会话顺序显示，可以按群聊、私聊和未读筛选。「联系人」按名称排列机器人已有的会话，不读取个人 QQ 好友名单。
 - 支持深色主题、表情输入和桌面端快捷选图
@@ -39,7 +40,7 @@
 - 已连接的白名单机器人可在群聊的「会话详情 → 群公告」查看入群须知、置顶标记、正文、图片、发布者、发布时间和已读人数。点开后按页查询，刷新返回首页。群公告不会写入聊天记录，关闭弹窗后清空当前页。
 - 消息发送者名字旁显示 `BOT`、`管理员`、`群主`徽标；用户角色从新收到的 SDK 事件权限中保存
 - 保存多个 Bot 账号并在 Web 中切换；同一时间只连接一个 Bot，每个账号使用独立聊天记录文件
-- 机器人设置中提供手动检查更新和一键更新，固定跟踪 GitHub 的 `origin/main`，按顺序执行 `git pull --ff-only origin main` 与 `pnpm install`
+- 机器人设置中提供手动检查更新和一键更新，固定跟踪 GitHub 的 `origin/main`，按顺序执行 `git pull --ff-only origin main` 与 `pnpm install`，再核对内置 SDK
 - 连接成功后通过 SDK 的 `bot.getSelfInfo()` 获取[机器人头像](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/users_me.get.html)，按账号缓存头像地址。桌面端、手机端和机器人发出的消息共用该头像。获取失败时沿用缓存，没有可用图片时显示默认图标。
 - 使用 `thirdqq.qlogo.cn/qqapp/{appid}/{openid}/100` 显示 C2C 联系人和群消息发送者头像
 - 使用 SSE 将新消息实时推送到浏览器
@@ -157,9 +158,13 @@ SDK 的唯一源码维护入口为仓库外层的 `sdk/qq-official-bot`。Web �
 `file:./packages/qq-official-bot` 使用同步后的 `lib/` 构建产物；该依赖目录中保留的
 `src/` 是历史快照，不作为 SDK 修改或重新构建的入口。SDK 修改后必须在源码目录
 执行 `pnpm run build`，再同步产物并刷新已安装依赖。上游仓库及同步说明见该目录下的 `README.md`。
-SDK 产物通过既有 GitHub 流程同步到 `packages/qq-official-bot/lib` 后，还需刷新 pnpm
-安装的 `file:` 依赖并重启工作台，再验证实际加载的 SDK 版本。宿主边界测试使用 fake Bot，
-同步后的 SDK 集成行为需单独验证。
+内置 SDK 的版本号可能保持不变，单独执行 `pnpm install` 有时会保留旧副本。
+一键更新、`pnpm start` 和 `pnpm dev` 会核对已安装的 SDK 与内置构建产物的 JavaScript 文件。
+发现差异时会执行 `pnpm update qq-official-bot --save=false --offline` 并再次核对。
+若启动时报 `Named export 'parseForwardMessage' not found`，先检查
+`packages/qq-official-bot/lib/message/index.js` 是否导出了 `parseForwardMessage`。
+若缺少导出，须先从 SDK 源码仓库构建并同步完整产物，重新安装相同的包无法补回接口。
+若内置产物完整但离线刷新失败，请在 Web 项目目录执行 `pnpm update qq-official-bot --save=false` 后重启。
 
 群公告查询使用 `bot.getGroupAnnouncements`。如果拉取更新后已安装的 SDK 缺少此方法，可在 Web 目录执行 `pnpm update qq-official-bot --save=false` 刷新本地依赖，再重启工作台。
 

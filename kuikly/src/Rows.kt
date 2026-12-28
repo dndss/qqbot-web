@@ -95,6 +95,21 @@ internal fun messageRow(message: dynamic, badges: Array<String>, labels: dynamic
     val row = element("div", "message-row " + message.direction)
     if (highlight) row.classList.add("message-highlighted")
     row.setAttribute("data-message-id", message.id)
+    val more = element("button", "message-more-button", "…")
+    more.setAttribute("type", "button")
+    more.setAttribute("aria-label", "操作 " + message.senderName + " 的消息")
+    more.title = "消息操作"
+    val parts = js("({})")
+    parts.row = row
+    parts.moreButton = more
+    if (message.parts != null && message.parts[0]?.type == "nudge" && message.status != "recalled") {
+        row.classList.add("message-nudge")
+        row.appendChild(element("time", "", time))
+        row.appendChild(element("span", "message-nudge-text", message.content))
+        row.appendChild(more)
+        parts.nudge = true
+        return parts
+    }
     val icon = element("span", "message-avatar")
     if (message.direction == "outgoing") {
         icon.setAttribute("aria-label", "机器人")
@@ -106,19 +121,12 @@ internal fun messageRow(message: dynamic, badges: Array<String>, labels: dynamic
     meta.appendChild(element("span", "message-sender", message.senderName))
     for (badge in badges) meta.appendChild(element("span", "sender-badge " + badge, labels[badge]))
     meta.appendChild(element("time", "", time))
-    val more = element("button", "message-more-button", "…")
-    more.setAttribute("type", "button")
-    more.setAttribute("aria-label", "操作 " + message.senderName + " 的消息")
-    more.title = "消息操作"
     meta.appendChild(more)
     stack.appendChild(meta)
     row.appendChild(icon)
     row.appendChild(stack)
-    val parts = js("({})")
-    parts.row = row
     parts.avatar = icon
     parts.stack = stack
-    parts.moreButton = more
     parts.bubble = element("div", "message-bubble")
     return parts
 }

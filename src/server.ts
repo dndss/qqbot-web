@@ -9,7 +9,7 @@ import { enrichPageImages } from './image-alternatives.ts'
 import { handleMediaRequest } from './media-download.ts'
 import { imageMetadata, messageElementUrl, normalizeMediaPart } from './message-media.ts'
 import { QrLoginError, waitForQrLogin } from './qr-login.ts'
-import { checkForUpdates, performUpdate, type UpdateResult } from './update.ts'
+import { checkForUpdates, performUpdate, type UpdateProgress, type UpdateResult } from './update.ts'
 import {
   cacheForwardImages,
   hasUncachedForwardImages,
@@ -76,7 +76,7 @@ let shutdownPromise: Promise<void> | null = null
 let updatePromise: Promise<UpdateResult> | null = null
 let updateState: {
   state: 'idle' | 'running' | 'completed' | 'failed'
-  phase: 'git-pull' | 'pnpm-install' | null
+  phase: UpdateProgress['phase'] | null
   message: string
   startedAt: number | null
   finishedAt: number | null
@@ -213,6 +213,27 @@ async function normalizeMessagePart(
   }
 }
 
+function nudgeName(user: Message.NudgeUser | undefined, group: boolean): string | undefined {
+  return (group && user?.member_nickname?.trim()) || user?.username?.trim() || undefined
+}
+
+function nudgePart(event: IncomingMessageLike, senderName: string, botMemberId?: string): MessagePart {
+  const { from, to, action } = event.nudge ?? {}
+  const group = event.message_type === 'group'
+  const targetId = (group && to?.member_openid) || to?.id || to?.user_openid
+  // 群内可能有多个机器人，不能仅凭 bot 标志判断目标是自己。
+  const targetsBot = to?.is_you ?? (group
+    ? Boolean(botMemberId && targetId === botMemberId)
+    : to?.bot ?? !from?.is_you)
+  const verb = typeof action === 'string' && action.trim()
+  return {
+    type: 'nudge',
+    from: from?.is_you ? '你' : senderName,
+    action: !verb || /^(poke|nudge|戳一戳)$/i.test(verb) ? '戳了戳' : verb,
+    to: targetsBot ? '你' : nudgeName(to, group) || (targetId ? `用户 ${shortId(targetId)}` : '某人'),
+  }
+}
+
 async function normalizeMessageParts(event: IncomingMessageLike, accountId: string): Promise<MessagePart[]> {
   if (!Array.isArray(event.message)) return []
   const parts = await Promise.all(event.message.map((element) => normalizeMessagePart(element, accountId)))
@@ -224,6 +245,7 @@ function messagePreview(parts: MessagePart[]): string {
     switch (part.type) {
       case 'text':
       case 'markdown': return part.text
+      case 'nudge': return `${part.from} ${part.action} ${part.to}`
       case 'image': return part.description || '[图片]'
       case 'face': return part.text || `[表情${part.id ? ` ${part.id}` : ''}]`
       case 'at': return `@${part.name || (part.userId === 'all' ? '所有人' : shortId(part.userId))}`
@@ -279,7 +301,7 @@ async function prepareConversationMessages(
   let page = await store.listMessagesPage(conversationId, limit, before, through, accountId)
   if (!accountId) return page
   const upgrades = page.messages.flatMap((message) => {
-    if (forwardPart(message)) return []
+    if (forwardPart(message) || message.parts?.[0]?.type === 'nudge') return []
     const parsed = parseForwardText(message.content)
     return parsed ? [{ messageId: message.id, patch: { parts: [parsed] } }] : []
   })
@@ -406,11 +428,17 @@ async function getGroupDetails(
 }
 
 async function normalizeIncoming(event: IncomingMessageLike, accountId: string): Promise<{ conversation: Conversation; message: StoredMessage } | null> {
-  const senderId = event.sender?.user_id ?? event.user_id ?? 'unknown'
-  const senderName = (event.message_type === 'group' ? event.sender?.member_nickname : undefined)
-    || event.sender?.user_name || `用户 ${shortId(senderId)}`
-  const senderOpenid = event.sender?.user_openid || senderId
-  const senderAvatarUrl = openidAvatarUrl(senderOpenid)
+  const isNudge = event.raw_message_type === 104
+  const from = isNudge ? event.nudge?.from : undefined
+  const group = event.message_type === 'group'
+  const nudgeOpenid = (group && from?.member_openid) || from?.user_openid || from?.id
+  const peerId = event.user_id || (isNudge ? event.sender?.user_openid || nudgeOpenid : undefined)
+  const senderId = event.sender?.user_id || peerId || 'unknown'
+  const senderName = (group && event.sender?.member_nickname)
+    || (from && nudgeName(from, group))
+    || event.sender?.user_name || (isNudge && senderId === 'unknown' ? '有人' : `用户 ${shortId(senderId)}`)
+  const senderOpenid = event.sender?.user_openid || nudgeOpenid || (senderId === 'unknown' ? undefined : senderId)
+  const senderAvatarUrl = senderOpenid && openidAvatarUrl(senderOpenid)
   let type: ConversationType
   let targetId: string
   let title: string
@@ -423,9 +451,9 @@ async function normalizeIncoming(event: IncomingMessageLike, accountId: string):
     profile = await getGroupDetails(targetId, { tolerateBotStateFailure: true })
     title = profile.title || event.group_name || `群聊 ${shortId(targetId)}`
     subtitle = 'QQ群聊'
-  } else if (event.message_type === 'private' && event.user_id) {
+  } else if (event.message_type === 'private' && peerId) {
     type = 'private'
-    targetId = event.user_id
+    targetId = peerId
     title = senderName
     subtitle = 'C2C私聊'
   } else {
@@ -436,7 +464,9 @@ async function normalizeIncoming(event: IncomingMessageLike, accountId: string):
   const userProfile = type === 'private' ? (await store.getConversation(conversationId))?.userProfile : undefined
   if (userProfile) title = userProfile.username || title
   const timestamp = event.timestamp ? event.timestamp * 1000 : Date.now()
-  const parts = await normalizeMessageParts(event, accountId)
+  const parts = isNudge
+    ? [nudgePart(event, userProfile?.username || senderName, profile.botState?.memberOpenid)]
+    : await normalizeMessageParts(event, accountId)
   const content = messagePreview(parts) || event.raw_message?.trim() || '[暂不支持展示的消息]'
   const indexes = messageSceneIndexes(event)
   return {

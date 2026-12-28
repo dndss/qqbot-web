@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
-import { parseForwardReference, parseImageUrl, parseReferenceMessage, type ImageService, type QQImageInfo, type ReferenceMessageNode } from 'qq-official-bot'
+import sdk, { type ImageService, type QQImageInfo, type ReferenceMessageNode } from 'qq-official-bot'
 import { forwardAttachments } from './forward-message.ts'
 import type { ForwardNodePart, StoredMessage } from './types.ts'
+
+const { parseForwardReference, parseImageUrl, parseReferenceMessage } = sdk
 
 export type ImageAlternative =
   | { url: string; source: 'file' | 'content'; sourceMessageId: string }

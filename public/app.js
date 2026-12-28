@@ -1474,11 +1474,10 @@ function renderMessages(options = {}) {
       elements.messageList.append(divider)
       lastDate = dateLabel
     }
-    const { row, avatar, stack, moreButton, bubble } = workbench.message(
+    const { row, avatar, stack, moreButton, bubble, nudge } = workbench.message(
       message, getMessageBadges(message), messageBadgeLabels, formatTime(message.timestamp),
       message.id === state.highlightedMessageId,
     )
-    avatar.addEventListener('contextmenu', (event) => openAvatarMenu(event, message))
     let selectedTextBeforeMenu
     moreButton.addEventListener('pointerdown', () => {
       selectedTextBeforeMenu = selectedMessageText(row)
@@ -1489,6 +1488,12 @@ function renderMessages(options = {}) {
       selectedTextBeforeMenu = undefined
       openMessageMenu(event, message, moreButton, selectedText)
     })
+    if (nudge) {
+      row.addEventListener('contextmenu', (event) => openMessageMenu(event, message))
+      elements.messageList.append(row)
+      continue
+    }
+    avatar.addEventListener('contextmenu', (event) => openAvatarMenu(event, message))
     const replyId = message.parts?.find((part) => part.type === 'reply' && part.messageId)?.messageId
     let body = bubble
     if ((message.refMsgIdx || replyId || message.quotedMessage || message.reference) && message.status !== 'recalled') {
@@ -1928,7 +1933,7 @@ function renderUpdateLog(result) {
   }
   elements.updateLog.classList.remove('hidden')
   elements.updateLog.textContent = result.steps.map((step) => {
-    const label = step.name === 'git-pull' ? 'git pull --ff-only origin main' : 'pnpm install'
+    const label = step.name === 'ensure-sdk' ? '核对内置 SDK' : step.command
     return `[${step.ok ? '完成' : '失败'}] ${label}\n${step.output || '没有输出。'}`
   }).join('\n\n')
 }
@@ -1957,7 +1962,7 @@ async function runManualUpdate() {
   }
   const check = state.update.check
   const warning = check.dirty ? '\n\n当前工作区有未提交修改，Git 可能拒绝拉取。' : ''
-  if (!window.confirm(`将执行 git pull --ff-only origin main 和 pnpm install。${warning}\n\n继续更新吗？`)) return
+  if (!window.confirm(`将执行 git pull --ff-only origin main 和 pnpm install，并按需刷新内置 SDK。${warning}\n\n继续更新吗？`)) return
   state.update.operation = { state: 'running', phase: 'git-pull', message: '正在更新…', startedAt: Date.now(), finishedAt: null }
   renderUpdateControls()
   try {

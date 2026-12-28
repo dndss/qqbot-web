@@ -203,6 +203,9 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .scroll-bottom-badge { position: absolute; top: -6px; right: -3px; }
 .message-row { display: flex; align-items: flex-start; gap: 10px; margin: 18px 0; }
 .message-row.outgoing { flex-direction: row-reverse; }
+.message-nudge { align-items: center; justify-content: center; gap: 8px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.message-nudge time { flex: none; font-size: 11px; }
+.message-nudge-text { max-width: min(80%, 580px); overflow-wrap: anywhere; text-align: center; }
 .message-avatar { width: 39px; height: 39px; font-size: 15px; }
 .message-row.outgoing .message-avatar { background: transparent; }
 .message-stack { display: flex; min-width: 0; max-width: min(82%, 640px); flex-direction: column; gap: 4px; }

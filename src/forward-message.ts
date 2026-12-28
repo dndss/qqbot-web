@@ -1,7 +1,11 @@
-import { parseForwardMessage } from 'qq-official-bot'
+import sdk from 'qq-official-bot'
 import type { MediaCache } from './media-cache.ts'
 import type { ForwardAttachmentPart, ForwardMessagePart, ForwardNodePart } from './types.ts'
 import { imageMetadata, messageElementUrl } from './message-media.ts'
+
+if (typeof sdk.parseForwardMessage !== 'function' || typeof sdk.parseForwardReference !== 'function') {
+  throw new Error('当前 qq-official-bot 缺少合并转发接口。请先确认仓库内置 SDK 包含完整的合并转发构建产物，再执行 pnpm update qq-official-bot --save=false。')
+}
 
 const MAX_CACHED_IMAGES_PER_FORWARD = 20
 
@@ -76,7 +80,7 @@ export function normalizeForwardData(value: unknown): ForwardMessagePart | undef
 }
 
 export function parseForwardText(content: string): ForwardMessagePart | undefined {
-  return normalizeForwardData(parseForwardMessage(content))
+  return normalizeForwardData(sdk.parseForwardMessage(content))
 }
 
 export function forwardAttachments(nodes: ForwardNodePart[]): ForwardAttachmentPart[] {

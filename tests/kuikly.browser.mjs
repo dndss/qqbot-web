@@ -31,6 +31,12 @@ const messages = [
   senderId: String(i), senderName, content, roles: senderName === '小雨' ? ['owner'] : [],
   timestamp: Date.now() - (6 - i) * 60000, status: 'received',
 }))
+const nudge = {
+  ...messages.at(-1), id: 'nudge', content: '小雨 戳了戳 你', timestamp: Date.now(),
+  parts: [{ type: 'nudge', from: '小雨', action: '戳了戳', to: '你' }],
+}
+messages.push(nudge)
+rooms[0].lastMessage = nudge.content
 
 try {
   await mkdir(screenshots, { recursive: true })
@@ -63,6 +69,7 @@ try {
     if (route.request().url() === missingAvatar) return route.fulfill({ status: 404 })
     const { pathname } = new URL(route.request().url())
     if (pathname.startsWith('/api/')) {
+      if (pathname === '/api/update/status') return route.fulfill({ json: { state: 'idle' } })
       if (pathname === '/api/status') return route.fulfill({ json: online
         ? { state: 'connected', account: { id: 'bot', name: '小蓝助手', avatarUrl } }
         : { state: 'disconnected' } })
@@ -106,6 +113,13 @@ try {
   await page.locator('.message-row').last().waitFor()
   await page.locator('#detail-panel').waitFor()
   await checkAvatars(avatarUrl, 2)
+  const notice = page.locator('[data-message-id="nudge"]')
+  assert.equal(await notice.locator('.message-nudge-text').textContent(), nudge.content)
+  assert.equal(await notice.locator('.message-avatar, .message-bubble').count(), 0)
+  assert.equal(await list.locator('.conversation-preview').first().textContent(), nudge.content)
+  await notice.click({ button: 'right' })
+  await page.getByRole('button', { name: '查看消息数据' }).waitFor()
+  await page.keyboard.press('Escape')
   await page.locator('#message-input').fill('草稿')
   await pushAvatar(missingAvatar)
   await checkAvatars('/favicon.svg', 2)
@@ -134,7 +148,17 @@ try {
   await list.locator('button').first().click()
   await page.locator('#chat-title').getByText(names[0]).waitFor()
   await checkAvatars(avatarUrl, 2)
+  await notice.locator('.message-more-button').waitFor()
   await shot('mobile-chat')
+  const live = {
+    ...nudge, id: 'live-nudge', content: '**小雨** 拍了拍 <小林>',
+    parts: [{ type: 'nudge', from: '**小雨**', action: '拍了拍', to: '<小林>' }],
+  }
+  await page.evaluate(message => {
+    const data = JSON.stringify({ message, accountId: 'bot' })
+    window.testEvents.dispatchEvent(new MessageEvent('message', { data }))
+  }, live)
+  assert.equal(await page.locator('[data-message-id="live-nudge"] .message-nudge-text').textContent(), live.content)
   // Simulate a keyboard that shrinks just the visual viewport, as on iOS.
   await page.locator('#message-input').fill('未发送的草稿')
   await page.evaluate(() => {
