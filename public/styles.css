@@ -596,18 +596,26 @@ dialog::backdrop { background: rgba(20,33,49,.42); backdrop-filter: blur(3px); }
 .clipboard-copy-buffer { position: fixed; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
 .context-menu-separator { height: 1px; margin: 5px 4px; background: var(--line); }
 
-.lightbox-dialog { width: min(1100px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); border: 1px solid #ffffff29; }
-.lightbox-dialog::backdrop { background: #0d1723dd; }
-.lightbox-shell { display: flex; height: min(80dvh, 780px); flex-direction: column; background: #101a24; color: #edf5f9; }
-.lightbox-topbar { display: flex; min-height: 55px; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 9px 4px 15px; border-bottom: 1px solid #ffffff29; }
-.lightbox-caption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-.lightbox-actions { display: flex; flex: none; }
+.lightbox-dialog {
+  width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0;
+  border: 0; border-radius: 0; overflow: hidden; background: #0c131b; color: #edf5f9;
+}
+.lightbox-dialog::backdrop { background: #0c131b; backdrop-filter: none; }
+.lightbox-topbar {
+  position: absolute; inset: 12px 12px auto; z-index: 1; display: flex; align-items: center;
+  justify-content: space-between; gap: 12px; pointer-events: none;
+}
+.lightbox-caption, .lightbox-actions { background: #101a24d9; border-radius: 24px; }
+.lightbox-caption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; padding: 8px 14px; }
+.lightbox-actions { display: flex; flex: none; padding: 2px; pointer-events: auto; }
 .lightbox-btn { color: inherit; }
-.lightbox-btn:hover, .lightbox-btn[aria-pressed="true"] { background: #ffffff20; }
-.lightbox-stage { display: grid; min-height: 0; flex: 1; place-items: center; padding: 12px; overflow: auto; }
-.lightbox-stage img { display: block; max-width: 100%; max-height: 100%; min-width: 0; min-height: 0; object-fit: contain; }
-.lightbox-dialog.zoomed .lightbox-stage { display: block; }
-.lightbox-dialog.zoomed img { min-width: 100%; max-width: none; max-height: none; margin: auto; }
+.lightbox-btn:hover { background: #ffffff20; }
+#lightbox-zoom { display: flex; justify-content: center; gap: 5px; width: 84px; border-radius: 20px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.lightbox-dialog.zoomed .zoom-plus { display: none; }
+.lightbox-stage { position: absolute; inset: 0; display: grid; place-items: center; overflow: clip; user-select: none; touch-action: none; }
+.lightbox-stage img { display: block; max-width: 100%; max-height: 100%; min-width: 0; min-height: 0; }
+.lightbox-dialog.zoomed img { cursor: grab; }
+.lightbox-dialog.zoomed img:active { cursor: grabbing; }
 
 @media (pointer: coarse), (max-width: 760px) {
   .message-quote-preview { min-height: 44px; }

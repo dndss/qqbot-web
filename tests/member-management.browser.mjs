@@ -32,6 +32,7 @@ let releaseRemoval
 const removalGate = new Promise((resolve) => { releaseRemoval = resolve })
 const context = {
   store, botAccountId: account.id, connectionState: 'connected', connectionOperation: 1, shuttingDown: false,
+  updateState: { state: 'idle', phase: null, message: '', startedAt: null, finishedAt: null },
   bot: {
     getGroupAnnouncements: async (id, { cursor, limit }) => {
       announcementCalls++
@@ -116,6 +117,7 @@ try {
   assert.doesNotMatch(await list.innerText(), /0 人已读/)
   await list.locator('img').click()
   await page.locator('#image-lightbox-dialog[open]').waitFor()
+  assert.deepEqual(await page.locator('#lightbox-stage').boundingBox(), { x: 0, y: 0, ...page.viewportSize() })
   await page.keyboard.press('Escape')
   await page.locator('#announcements-next').click()
   await list.getByText('上一期公告').waitFor()

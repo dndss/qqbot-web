@@ -2429,7 +2429,7 @@ document.addEventListener('pointerdown', (event) => {
 })
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
-    if (elements.announcementsDialog.open || elements.forwardDialog.open) return
+    if (elements.imageLightboxDialog.open || elements.announcementsDialog.open || elements.forwardDialog.open) return
     const menu = getOpenComposerMenu()
     if (menu) {
       event.preventDefault()
@@ -2507,20 +2507,117 @@ function openImageLightbox(event) {
 elements.messageList.addEventListener('click', openImageLightbox)
 elements.forwardList.addEventListener('click', openImageLightbox)
 elements.announcementsList.addEventListener('click', openImageLightbox)
-elements.closeLightbox.addEventListener('click', () => elements.imageLightboxDialog.close())
-elements.lightboxZoom.addEventListener('click', () => {
-  const zoomed = elements.imageLightboxDialog.classList.toggle('zoomed')
-  elements.lightboxZoom.setAttribute('aria-pressed', String(zoomed))
-})
-elements.imageLightboxDialog.addEventListener('click', (event) => {
-  if (event.target.matches('.lightbox-stage')) elements.imageLightboxDialog.close()
-})
-elements.imageLightboxDialog.addEventListener('close', () => {
-  elements.lightboxImage.removeAttribute('src')
-  elements.lightboxOriginal.removeAttribute('href')
-  elements.lightboxZoom.setAttribute('aria-pressed', 'false')
-  elements.imageLightboxDialog.classList.remove('zoomed')
-})
+
+function setupLightbox() {
+  const { imageLightboxDialog: dialog, lightboxStage: stage, lightboxImage: image, lightboxZoom: zoom } = elements
+  let scale = 1
+  let x = 0
+  let y = 0
+  const pointers = new Map()
+  let pinch = null
+  let pinched = false
+
+  function render() {
+    if (!dialog.open || !image.naturalWidth) return
+    const width = stage.clientWidth
+    const height = stage.clientHeight
+    const fit = Math.min(width / image.naturalWidth, height / image.naturalHeight)
+    const maxX = Math.max(0, (image.naturalWidth * fit * scale - width) / 2)
+    const maxY = Math.max(0, (image.naturalHeight * fit * scale - height) / 2)
+    x = Math.max(-maxX, Math.min(maxX, x))
+    y = Math.max(-maxY, Math.min(maxY, y))
+    image.style.width = `${image.naturalWidth * fit}px`
+    image.style.transform = `translate(${x}px, ${y}px) scale(${scale})`
+  }
+
+  function stagePoint(event) {
+    const rect = stage.getBoundingClientRect()
+    return { x: event.clientX - rect.left - rect.width / 2, y: event.clientY - rect.top - rect.height / 2 }
+  }
+
+  function imagePoint(point) {
+    return { x: (point.x - x) / scale, y: (point.y - y) / scale }
+  }
+
+  function setScale(next, focus = { x: 0, y: 0 }, anchor = imagePoint(focus)) {
+    scale = Math.max(1, Math.min(8, next))
+    // 让同一个图片位置跟随鼠标或双指中点。
+    x = scale === 1 ? 0 : focus.x - anchor.x * scale
+    y = scale === 1 ? 0 : focus.y - anchor.y * scale
+    dialog.classList.toggle('zoomed', scale > 1)
+    elements.lightboxScale.textContent = `${Math.round(scale * 100)}%`
+    zoom.title = scale > 1 ? '还原（放大后可拖动图片）' : '放大（也可滚轮缩放）'
+    zoom.setAttribute('aria-label', scale > 1 ? '还原' : '放大')
+    render()
+  }
+
+  image.addEventListener('load', render)
+  new ResizeObserver(render).observe(stage)
+  zoom.addEventListener('click', () => setScale(scale > 1 ? 1 : 2))
+  stage.addEventListener('wheel', (event) => {
+    event.preventDefault()
+    if (!event.deltaY || pointers.size) return
+    const delta = event.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? event.deltaY : Math.sign(event.deltaY) * 100
+    setScale(scale * Math.exp(-delta * 0.002), stagePoint(event))
+  }, { passive: false })
+
+  function pinchGeometry() {
+    const [a, b] = pointers.values()
+    return {
+      x: (a.x + b.x) / 2, y: (a.y + b.y) / 2,
+      distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+    }
+  }
+
+  stage.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || pointers.size >= 2) return
+    if (!pointers.size) pinched = false
+    if (event.pointerType !== 'touch' && (pointers.size || scale === 1 || event.target !== image)) return
+    event.target.setPointerCapture(event.pointerId)
+    pointers.set(event.pointerId, stagePoint(event))
+    if (pointers.size === 2) {
+      const center = pinchGeometry()
+      pinch = { scale, distance: center.distance, anchor: imagePoint(center) }
+      pinched = true
+    }
+  })
+  stage.addEventListener('pointermove', (event) => {
+    const previous = pointers.get(event.pointerId)
+    if (!previous) return
+    const point = stagePoint(event)
+    pointers.set(event.pointerId, point)
+    if (pinch) {
+      const center = pinchGeometry()
+      setScale(pinch.scale * center.distance / pinch.distance, center, pinch.anchor)
+    } else if (scale > 1 && (event.target === image || pinched)) {
+      x += point.x - previous.x
+      y += point.y - previous.y
+      render()
+    }
+  })
+  function endPointer(event) {
+    if (pointers.delete(event.pointerId)) pinch = null
+  }
+  stage.addEventListener('pointerup', endPointer)
+  stage.addEventListener('pointercancel', endPointer)
+  stage.addEventListener('lostpointercapture', endPointer)
+
+  elements.closeLightbox.addEventListener('click', () => dialog.close())
+  stage.addEventListener('click', (event) => {
+    if (event.target === stage && !pinched) dialog.close()
+  })
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return
+    pointers.clear()
+    pinch = null
+    pinched = false
+    setScale(1)
+    image.removeAttribute('style')
+    image.removeAttribute('src')
+    elements.lightboxOriginal.removeAttribute('href')
+  })
+}
+setupLightbox()
 
 elements.composer.addEventListener('submit', async (event) => {
   event.preventDefault()

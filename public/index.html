@@ -18,7 +18,7 @@
         } catch {}
       })()
     </script>
-    <link rel="stylesheet" href="/styles.css?v=40" />
+    <link rel="stylesheet" href="/styles.css?v=42" />
   </head>
   <body>
     <main id="app-shell" class="app-shell" aria-label="QQ Bot 消息工作台"></main>
@@ -399,24 +399,23 @@
     </dialog>
 
     <dialog id="image-lightbox-dialog" class="lightbox-dialog" aria-label="图片预览">
-      <div class="lightbox-shell">
-        <div class="lightbox-topbar">
-          <span id="lightbox-caption" class="lightbox-caption">图片预览</span>
-          <div class="lightbox-actions">
-            <button id="lightbox-zoom" class="lightbox-btn" type="button" title="缩放切换" aria-label="缩放切换" aria-pressed="false">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M11 8v6M8 11h6"/></svg>
-            </button>
-            <a id="lightbox-original" class="lightbox-btn" href="#" target="_blank" rel="noopener noreferrer" title="在新标签页打开原图" aria-label="打开原图">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>
-            </a>
-            <button id="close-lightbox" class="lightbox-btn" type="button" title="关闭" aria-label="关闭预览">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
-            </button>
-          </div>
+      <div class="lightbox-topbar">
+        <span id="lightbox-caption" class="lightbox-caption">图片预览</span>
+        <div class="lightbox-actions">
+          <button id="lightbox-zoom" class="lightbox-btn" type="button" title="放大（也可滚轮缩放）" aria-label="放大">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M8 11h6"/><path class="zoom-plus" d="M11 8v6"/></svg>
+            <span id="lightbox-scale">100%</span>
+          </button>
+          <a id="lightbox-original" class="lightbox-btn" href="#" target="_blank" rel="noopener noreferrer" title="在新标签页打开原图" aria-label="打开原图">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>
+          </a>
+          <button id="close-lightbox" class="lightbox-btn" type="button" title="关闭" aria-label="关闭预览">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
         </div>
-        <div class="lightbox-stage">
-          <img id="lightbox-image" alt="图片预览" />
-        </div>
+      </div>
+      <div id="lightbox-stage" class="lightbox-stage">
+        <img id="lightbox-image" alt="图片预览" draggable="false" />
       </div>
     </dialog>
 
@@ -424,6 +423,6 @@
     <div id="toast" class="toast" role="status"></div>
     <script src="/kuikly.js?v=2"></script>
     <script type="importmap">{"imports":{"markdown-it/browser":"/vendor/markdown-it.js?v=15.0.3"}}</script>
-    <script type="module" src="/app.js?v=49"></script>
+    <script type="module" src="/app.js?v=51"></script>
   </body>
 </html>
