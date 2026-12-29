@@ -1356,25 +1356,35 @@ function showReferenceSnapshot(message) {
   showForward('引用消息的聊天记录', records, { message, snapshot })
 }
 
+// 实时推送未查询磁盘。仅在用户点击时查找尚未加载的原消息。
+const liveMessages = new WeakSet()
+
 function renderMessageReference(bubble, message, indexes) {
   const quoted = findReferencedMessage(message, indexes) || message.reference
-  if (quoted) {
+  const key = message.refMsgIdx || message.parts?.find(part => part.type === 'reply' && part.messageId)?.messageId
+  const canLookup = liveMessages.has(message) && key && !key.startsWith('TMP_')
+  if (quoted || canLookup) {
     const preview = document.createElement('button')
     preview.type = 'button'
     preview.className = 'message-quote message-quote-preview message-quote-linked'
-    const text = quoted.status === 'recalled' ? '[消息已撤回]' : quoted.content
-    const images = quoted.status === 'recalled' ? [] : quoted.parts?.filter(part => part.type === 'image')
-      ?? (quoted.image ? [quoted.image] : [])
-    setQuotePreview(preview, quoted.senderName, text, quoted.timestamp, images)
+    if (quoted) {
+      const text = quoted.status === 'recalled' ? '[消息已撤回]' : quoted.content
+      const images = quoted.status === 'recalled' ? [] : quoted.parts?.filter(part => part.type === 'image')
+        ?? (quoted.image ? [quoted.image] : [])
+      setQuotePreview(preview, quoted.senderName, text, quoted.timestamp, images)
+    } else {
+      setQuotePreview(preview, '定位原消息')
+    }
     preview.title = '定位原消息'
     preview.addEventListener('click', () => void locateReferencedMessage(message, preview))
     bubble.append(preview)
-    return
+    if (quoted) return
   }
   // TMP_ 等索引无法定位原消息，只预览 SDK 快照的直接引用，不根据文本猜测发送者。
   const snapshot = message.quotedMessage
   const hasNodes = Array.isArray(snapshot?.nodes) && snapshot.nodes.length > 0
   if (!hasNodes && !snapshot?.raw && !snapshot?.truncated) {
+    if (canLookup) return
     const missing = document.createElement('div')
     missing.className = 'message-quote message-quote-missing'
     missing.textContent = '原消息未保存在当前会话中'
@@ -2796,6 +2806,7 @@ eventSource.addEventListener('message', async (event) => {
   const isNew = selected && !state.messages.some((item) => item.id === message.id)
   if (isNew || (!selected && imageKeyUpdated)) messageImages.observe(message, imageKeyUpdated)
   if (isNew) {
+    liveMessages.add(message)
     state.messages.push(message)
     if (message.direction === 'incoming' && !shouldFollowLatest && isChatVisible()) state.pendingLatestCount += 1
   }

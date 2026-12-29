@@ -19,7 +19,6 @@ import type {
 } from './types.ts'
 
 const EMPTY_REGISTRY: AccountRegistry = { selectedAccountId: null, accounts: [] }
-const RECENT_INCOMING_LIMIT = 99
 const MAX_HISTORY_WARNINGS = 100
 const REFERENCE_DEPTH = 16
 const IMAGE_INDEX_LIMIT = 8
@@ -124,7 +123,6 @@ export class JsonStore {
   readonly accountsPath: string
   readonly legacyConfigPath: string
   #registry: AccountRegistry = structuredClone(EMPTY_REGISTRY)
-  #recentIncoming = new Set<string>()
   #imageIndexes = new Map<string, ConversationImageIndex>()
   #historyWarnings = new Set<string>()
   #diskQueue: Promise<void> = Promise.resolve()
@@ -172,7 +170,6 @@ export class JsonStore {
       registryChanged = true
     }
     if (registryChanged) await this.#writeJson(this.accountsPath, this.#registry)
-    this.#recentIncoming.clear()
     this.#imageIndexes.clear()
   }
 
@@ -316,14 +313,6 @@ export class JsonStore {
     }, undefined, accountId)
   }
 
-  withMessageReference(message: StoredMessage, accountId = this.#registry.selectedAccountId): Promise<StoredMessage> {
-    if (!referenceKey(message)) return Promise.resolve(message)
-    return this.#withAccount(async (id) => {
-      const files = await this.#messageFiles(id, message.conversationId)
-      return withReference(message, await this.#referenceIndexes(files, [message]))
-    }, message, accountId)
-  }
-
   async listMessages(conversationId: string, limit = 200): Promise<StoredMessage[]> {
     return (await this.listMessagesPage(conversationId, limit)).messages
   }
@@ -374,17 +363,12 @@ export class JsonStore {
     accountId = this.#registry.selectedAccountId,
   ): Promise<Conversation | undefined> {
     if (!accountId) throw new Error('尚未选择 Bot 账号')
-    return this.#withAccount(async (id) => {
+    return this.#withAccount<Conversation | undefined>(async (id) => {
       const incoming = message.direction === 'incoming'
-      const key = JSON.stringify([conversation.id, message.id])
-      if (incoming && this.#recentIncoming.has(key)) return
-
       const conversations = await this.#readConversations(id)
       const existingIndex = conversations.findIndex((item) => item.id === conversation.id)
       const existing = conversations[existingIndex]
       const directory = this.#messageDirectory(id, existing ?? conversation)
-      const files = await this.#messageFilesIn(directory, conversation.id)
-      if ((await this.#findMessages(files, [message.id])).size) return
 
       const nextConversation: Conversation = {
         ...existing,
@@ -405,12 +389,6 @@ export class JsonStore {
       const path = join(directory, this.#messageDate(message.timestamp) + '.jsonl')
       await this.#appendMessage(path, message, id, conversations)
       this.#imageIndexes.get(conversation.id)?.add(path, message)
-      if (incoming) {
-        this.#recentIncoming.add(key)
-        if (this.#recentIncoming.size > RECENT_INCOMING_LIMIT) {
-          this.#recentIncoming.delete(this.#recentIncoming.values().next().value!)
-        }
-      }
       return nextConversation
     }, undefined, accountId)
   }
@@ -501,7 +479,6 @@ export class JsonStore {
   async #saveRegistry(registry: AccountRegistry): Promise<void> {
     await this.#writeJson(this.accountsPath, registry)
     if (registry.selectedAccountId !== this.#registry.selectedAccountId) {
-      this.#recentIncoming.clear()
       this.#imageIndexes.clear()
     }
     this.#registry = registry

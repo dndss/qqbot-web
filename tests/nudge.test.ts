@@ -43,7 +43,6 @@ test('SDK nudges reach group and C2C history, previews and live events as plain 
     nudge: { from: { username: '小林', member_nickname: '林同学' }, to: { is_you: true, username: 'Bot' } },
   }
   await receive('first', fields)
-  await receive('first', fields)
   assert.equal(events.length, 1)
   assert.equal(events[0].conversation.lastMessage, '林同学 戳了戳 你')
   assert.equal(events[0].conversation.unread, 1)
@@ -79,4 +78,12 @@ test('SDK nudges reach group and C2C history, previews and live events as plain 
     nudge: { from: { username: '昵称' }, to: { is_you: false, username: '小北' } },
   })
   assert.equal(events[7].message.content, '群名片 戳了戳 小北')
+
+  await receive('first', fields)
+  assert.equal(events[8].message.id, 'first')
+  assert.equal(events[8].conversation.unread, events[7].conversation.unread + 1)
+  await receive('reply', { message_type: 0, content: '回复', messagescene: { ext: ['refmsgidx=idx'] } })
+  assert.equal(events[9].message.refMsgIdx, 'idx')
+  assert.equal(events[9].message.reference, undefined)
+  assert.equal((await store.getMessageReference('group:g', 'reply'))?.id, 'first')
 })

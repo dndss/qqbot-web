@@ -1020,6 +1020,19 @@ try {
   await recoveredImage.evaluate((image) => image.decode())
   assert.equal(await recoveredImage.getAttribute('src'), url + '/test-markdown-image.svg')
   assert.deepEqual(unexpectedRequests, [])
+  await selectFixture()
+  delayReference = false
+  const liveReply = { ...fixture.messages[440], id: 'live-reply', timestamp: fixture.messages[449].timestamp + 1000 }
+  await fixture.store.addMessage(fixture.conversation, liveReply)
+  const requestsBeforeReply = referenceRequests
+  broadcast('message', { message: liveReply, accountId: primaryAccountId })
+  await row('live-reply').getByTitle('定位原消息').waitFor()
+  assert.equal(referenceRequests, requestsBeforeReply)
+  assert.equal(await row('message-030').count(), 0)
+  await locateQuote('live-reply')
+  await row('message-030').and(page.locator('.message-highlighted')).waitFor()
+  await verifyLinkedQuote('live-reply', 30)
+  assert.equal(referenceRequests, requestsBeforeReply + 1)
   assert.deepEqual(errors, [])
   console.log('Browser checks passed: Markdown, media, forwarded chat cards and dialogs, audio playback and downloads, desktop/mobile/touch, references and copying.')
   console.log(`Screenshots: ${outputDirectory}`)

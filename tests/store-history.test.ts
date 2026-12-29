@@ -181,34 +181,32 @@ test('append and recall preserve every message across day boundaries and concurr
   assert.equal((await readFile(olderPath, 'utf8')).trim().split('\n').length, 2)
 })
 
-test('99 inbound IDs are retained for deduplication and the archive remains authoritative', async (t) => {
-  const { store, account, root, source } = await fixture(t)
-  const messages = Array.from({ length: 100 }, (_, index) => message('incoming-' + index, midnight + index))
-  for (const entry of messages) await store.addMessage(conversation, entry)
-  const [evicted, oldestCached] = messages
-  assert.equal(await store.addMessage(conversation, evicted), undefined)
-  assert.equal((await store.getConversation(conversation.id))?.unread, 100)
-  assert.equal((await store.listMessagesPage(conversation.id)).messages.length, 100)
-
-  const probe = join(source, '2026-12-12.jsonl')
-  // 模拟磁盘历史已移走，只有最近的 99 条仍能通过内存去重。
-  await writeFile(probe, '')
-  assert.equal(await store.addMessage(conversation, oldestCached), undefined)
-  assert.equal(await store.getMessage(conversation.id, oldestCached.id), undefined)
-  assert.ok(await store.addMessage(conversation, evicted))
-
+test('append preserves every delivery without parsing current or older JSONL records', async (t) => {
+  const { store, root, source } = await fixture(t)
+  const warn = t.mock.method(console, 'warn', () => {})
+  const today = join(source, '2026-12-12.jsonl')
+  const yesterday = join(source, '2026-12-11.jsonl')
+  await writeFile(yesterday, 'invalid older record\n')
+  await writeFile(today, 'invalid current record')
+  const entry = message('repeated', midnight)
+  await Promise.all([store.addMessage(conversation, entry), store.addMessage(conversation, entry)])
   const reloaded = new JsonStore(root)
   await reloaded.initialize()
-  assert.ok(await reloaded.addMessage(conversation, oldestCached))
-  await writeFile(probe, '')
-  assert.equal(await store.addMessage(conversation, evicted), undefined)
+  await reloaded.addMessage(conversation, entry)
+  assert.equal(warn.mock.callCount(), 0)
+  assert.equal(await readFile(today, 'utf8'), 'invalid current record\n' + (JSON.stringify(entry) + '\n').repeat(3))
+  assert.equal(await readFile(yesterday, 'utf8'), 'invalid older record\n')
+  assert.equal((await reloaded.getConversation(conversation.id))?.unread, 3)
+})
+
+test('queued appends reject stale accounts after a switch', async (t) => {
+  const { store, account } = await fixture(t)
   const other = await store.saveAccount({ appid: 'other', secret: 'test', name: 'Other' })
   await store.selectAccount(account.id)
-  assert.ok(await store.addMessage(conversation, evicted))
   const switched = store.selectAccount(other.id)
   const stale = store.addMessage(conversation, message('stale', midnight), account.id)
   await assert.rejects(stale, /Bot 账号已切换/)
   await switched
   assert.equal(await store.getMessage(conversation.id, 'stale'), undefined)
-  assert.ok(await store.addMessage(conversation, oldestCached))
+  assert.ok(await store.addMessage(conversation, message('current', midnight)))
 })

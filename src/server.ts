@@ -521,10 +521,9 @@ async function handleIncoming(event: IncomingMessageLike, accountId: string): Pr
   const normalized = await normalizeIncoming(event, accountId)
   if (accountId !== botAccountId || accountId !== store.getActiveAccount()?.id) return
   if (!normalized) return
-  const conversation = await store.addMessage(normalized.conversation, normalized.message, accountId)
-  if (!conversation || accountId !== store.getActiveAccount()?.id) return
-  const message = await store.withMessageReference(normalized.message, accountId)
-  if (accountId !== botAccountId || accountId !== store.getActiveAccount()?.id) return
+  const { message } = normalized
+  const conversation = await store.addMessage(normalized.conversation, message, accountId)
+  if (!conversation || accountId !== botAccountId || accountId !== store.getActiveAccount()?.id) return
   const service = bot?.imageService
   // 凭证归属由 SDK 判断。引用附件也能更新凭证，无需把引用原文传给浏览器。
   const isSource = (url?: string) => !!url && service?.latestImage(url, message.conversationId)?.sourceId === message.id
