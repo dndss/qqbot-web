@@ -240,7 +240,7 @@ function formatTime(timestamp) {
 function safeMediaUrl(value) {
   if (typeof value !== 'string' || !value) return null
   try {
-    const url = new URL(value, window.location.href)
+    const url = new URL(value, document.baseURI)
     return ['http:', 'https:'].includes(url.protocol) ? url.href : null
   } catch {
     return null
@@ -1193,36 +1193,14 @@ function renderAccounts() {
 }
 
 function applyAccountSnapshot(snapshot) {
-  closeForward()
   state.accountGeneration += 1
   state.detailRefresh = null
-  closeMessageData()
-  stopAllAudioPlayers()
   state.accounts = snapshot.accounts || []
   state.conversations = snapshot.conversations || []
   state.status = snapshot.status || state.status
-  state.selectedId = null
-  state.messages = []
-  state.missingImages.clear()
-  messageImages.clear()
-  state.messagesHasMore = false
-  state.messagesCursor = null
-  state.loadingOlderMessages = false
-  state.messageLoadToken += 1
-  state.referenceNavigationToken += 1
-  state.locatingReference = false
-  state.highlightedMessageId = null
-  state.pendingLatestCount = 0
-  clearTimeout(focusReferencedMessage.timer)
-  closeMobileChat()
-  if (history.state?.mobileDetailOpen || history.state?.mobileChatOpen) {
-    history.replaceState({ ...history.state, mobileDetailOpen: false, mobileChatOpen: false }, '')
-  }
-  resetComposer(true)
   renderAccounts()
   renderStatus()
-  renderConversations()
-  renderSelectedConversation()
+  showConversationList()
 }
 
 function renderConversations() {
@@ -1733,7 +1711,7 @@ async function loadConversations() {
   const conversations = await api('/api/conversations')
   if (accountGeneration !== state.accountGeneration) return
   state.conversations = conversations
-  if (state.selectedId && !state.conversations.some((item) => item.id === state.selectedId)) state.selectedId = null
+  if (state.selectedId && !state.conversations.some((item) => item.id === state.selectedId)) return showConversationList()
   renderConversations()
   renderSelectedConversation()
 }
@@ -1744,16 +1722,13 @@ function applyMessagePageInfo(page) {
   for (const url of page.missingImages ?? []) state.missingImages.add(url)
 }
 
-async function selectConversation(id) {
+function resetConversation(id) {
   closeForward()
   closeMessageData()
   elements.imageLightboxDialog.close()
   stopAllAudioPlayers()
-  const shouldOpenMobileHistory = phoneLayout.matches && !document.body.classList.contains('mobile-chat-open')
-  const loadToken = ++state.messageLoadToken
-  setMobileDetailOpen(false)
-  if (history.state?.mobileDetailOpen) history.replaceState({ ...history.state, mobileDetailOpen: false }, '')
-  if (state.selectedId !== id) resetComposer(true)
+  state.messageLoadToken += 1
+  if (!id || state.selectedId !== id) resetComposer(true)
   closeContextMenu()
   state.selectedId = id
   state.messages = []
@@ -1767,16 +1742,62 @@ async function selectConversation(id) {
   state.highlightedMessageId = null
   state.pendingLatestCount = 0
   clearTimeout(focusReferencedMessage.timer)
+  elements.messageList.replaceChildren()
+  syncChatLayout()
+  renderConversations()
+  renderSelectedConversation()
+}
+
+function showConversationList() {
+  history.replaceState(null, '', '/')
+  resetConversation(null)
+}
+
+function conversationPath(conversation) {
+  const folder = conversation.type === 'group' ? 'groups' : 'users'
+  return `/${folder}/${encodeURIComponent(conversation.targetId)}`
+}
+
+function restoreConversationRoute() {
+  const match = location.pathname.match(/^\/(users|groups)\/([^/]+)\/?$/)
+  if (!match) {
+    if (state.selectedId) showConversationList()
+    return
+  }
+  const type = match[1] === 'groups' ? 'group' : 'private'
+  let targetId
+  try { targetId = decodeURIComponent(match[2]) } catch { /* 无效链接按未找到会话处理 */ }
+  const conversation = targetId && state.conversations.find(item => item.type === type && item.targetId === targetId)
+  const accountId = history.state?.chatAccountId
+  if (!conversation || (accountId && accountId !== state.status.account?.id)) {
+    showConversationList()
+    showToast('当前机器人账号中找不到该会话。', true)
+    return
+  }
+  // 打开和关闭手机详情页共用会话地址，保留草稿、滚动位置和正在播放的语音。
+  if (state.selectedId === conversation.id) return syncChatLayout()
+  return selectConversation(conversation.id, true)
+}
+
+async function selectConversation(id, restore = false) {
+  const conversation = state.conversations.find(item => item.id === id)
+  if (!conversation) return
+  const path = conversationPath(conversation)
+  const chatAccountId = state.status.account?.id
+  if (restore) {
+    history.replaceState({ ...history.state, chatAccountId }, '', path)
+  } else if (location.pathname !== path) {
+    history.pushState({ chatAccountId, fromList: !state.selectedId }, '', path)
+  }
+  resetConversation(id)
+  const loadToken = state.messageLoadToken
   const isCurrent = () => state.selectedId === id && state.messageLoadToken === loadToken
   let page
   try {
     page = await api(`/api/conversations/${encodeURIComponent(id)}/messages?limit=200`)
   } catch (error) {
     if (!isCurrent()) return
-    state.selectedId = null
-    closeMobileChat()
-    renderConversations()
-    renderSelectedConversation()
+    showConversationList()
     showToast('加载聊天记录失败，请重新选择会话重试。' + error.message, true)
     return
   }
@@ -1795,11 +1816,6 @@ async function selectConversation(id) {
   renderConversations()
   renderSelectedConversation()
   renderMessages({ stickToBottom: true })
-  if (phoneLayout.matches) {
-    document.body.classList.add('mobile-chat-open')
-    syncDetailPanel()
-    if (shouldOpenMobileHistory) history.pushState({ ...history.state, mobileChatOpen: true }, '')
-  }
 }
 
 async function loadOlderMessages() {
@@ -1826,11 +1842,9 @@ async function loadOlderMessages() {
   }
 }
 
-function closeMobileChat() {
-  document.body.classList.remove('mobile-chat-open')
-  setMobileDetailOpen(false)
-  closeContextMenu()
-  closeComposerMenus()
+function syncChatLayout() {
+  document.body.classList.toggle('mobile-chat-open', Boolean(state.selectedId && phoneLayout.matches))
+  setMobileDetailOpen(Boolean(state.selectedId && history.state?.mobileDetailOpen && overlayDetails.matches))
 }
 
 function setMobileDetailOpen(open) {
@@ -1880,18 +1894,17 @@ elements.mobileDetailBack.addEventListener('click', () => {
 })
 
 elements.mobileBackButton.addEventListener('click', () => {
-  if (history.state?.mobileChatOpen) history.back()
-  else closeMobileChat()
+  if (history.state?.fromList) history.back()
+  else showConversationList()
 })
 
-window.addEventListener('popstate', (event) => {
+function onHistoryChange() {
   closeForward()
   closeAnnouncements()
-  document.body.classList.toggle('mobile-chat-open', Boolean(event.state?.mobileChatOpen && state.selectedId && phoneLayout.matches))
-  setMobileDetailOpen(Boolean(event.state?.mobileDetailOpen && state.selectedId && overlayDetails.matches))
   closeContextMenu()
   closeComposerMenus()
-})
+  void restoreConversationRoute()
+}
 
 function showToast(message, isError = false) {
   elements.toast.textContent = message
@@ -2518,12 +2531,8 @@ window.visualViewport?.addEventListener('scroll', fitMobileViewport)
 window.addEventListener('resize', () => {
   fitMobileViewport()
   closeContextMenu()
-  document.body.classList.toggle('mobile-chat-open', Boolean(phoneLayout.matches && state.selectedId && history.state?.mobileChatOpen))
-  if (!overlayDetails.matches) {
-    closeMobileDetail()
-    if (history.state?.mobileDetailOpen) history.replaceState({ ...history.state, mobileDetailOpen: false }, '')
-  }
-  syncDetailPanel()
+  if (!overlayDetails.matches && history.state?.mobileDetailOpen) history.replaceState({ ...history.state, mobileDetailOpen: false }, '')
+  syncChatLayout()
   updateScrollBottomButton()
 })
 elements.scrollBottomButton.addEventListener('click', () => {
@@ -2854,6 +2863,8 @@ eventSource.addEventListener('reset', (event) => {
 const initialStatus = state.status
 Promise.all([api('/api/status'), api('/api/accounts'), api('/api/conversations')])
   .then(([status, accounts, conversations]) => {
+    window.addEventListener('popstate', onHistoryChange)
+    if (state.accountGeneration !== 0) return
     // A live status (including a newly fetched avatar) may arrive while history loads.
     if (state.status === initialStatus) state.status = status
     state.accounts = accounts
@@ -2863,6 +2874,7 @@ Promise.all([api('/api/status'), api('/api/accounts'), api('/api/conversations')
     renderConversations()
     renderSelectedConversation()
     renderUpdateControls()
+    return restoreConversationRoute()
   })
   .catch((error) => showToast(error.message, true))
 

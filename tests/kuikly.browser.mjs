@@ -19,6 +19,10 @@ const rooms = names.map((title, i) => ({
   subtitle: i % 2 ? '私聊' : '群聊', groupMemberCount: 26, unread: i === 1 ? 2 : i === 4 ? 8 : 0,
   lastMessage: previews[i], updatedAt: Date.now() - 1_800_000 * i,
 }))
+const openid = '0123456789ABCDEF0123456789ABCDEF'
+rooms[0].targetId = rooms[1].targetId = openid
+const groupPath = '/groups/' + openid
+const userPath = '/users/' + openid
 const messages = [
   ['小雨', '这周六的徒步活动，在哪里集合呀？'],
   ['小蓝助手', '早上 8:30 在公园南门集合。全程约 6 公里，预计中午返回。'],
@@ -75,12 +79,17 @@ try {
         : { state: 'disconnected' } })
       if (pathname === '/api/accounts') return route.fulfill({ json: online ? [{ name: '小蓝助手', id: 'bot', selected: true }] : [] })
       if (pathname === '/api/conversations') return route.fulfill({ json: online ? rooms : [] })
-      if (pathname.endsWith('/messages')) return route.fulfill({ json: { messages, hasMore: false } })
+      if (pathname.endsWith('/messages')) {
+        const room = rooms.find(item => pathname === '/api/conversations/' + encodeURIComponent(item.id) + '/messages')
+        assert.ok(room)
+        const rows = room === rooms[0] ? messages : [{ ...messages[0], conversationId: room.id, content: room.title }]
+        return route.fulfill({ json: { messages: rows, hasMore: false } })
+      }
       if (pathname.endsWith('/read')) return route.fulfill({ json: {} })
       throw new Error('Unexpected API ' + pathname)
     }
     const path = pathname === '/vendor/markdown-it.js' ? fileURLToPath(import.meta.resolve('markdown-it/browser'))
-      : fileURLToPath(new URL('../public/' + (pathname === '/' ? 'index.html' : pathname.slice(1)), import.meta.url))
+      : fileURLToPath(new URL('../public/' + (route.request().isNavigationRequest() ? 'index.html' : pathname.slice(1)), import.meta.url))
     await route.fulfill({ path })
   })
 
@@ -111,6 +120,20 @@ try {
   assert.deepEqual(await list.locator('strong').allTextContents(), names)
   await list.locator('button').first().click()
   await page.locator('.message-row').last().waitFor()
+  assert.equal(new URL(page.url()).pathname, groupPath)
+  await list.locator('button').nth(1).click()
+  await page.locator('.message-bubble').getByText(names[1], { exact: true }).waitFor()
+  assert.equal(new URL(page.url()).pathname, userPath)
+  await page.goBack()
+  await page.locator('[data-message-id="nudge"]').waitFor()
+  assert.equal(new URL(page.url()).pathname, groupPath)
+  await page.goForward()
+  await page.locator('#chat-title').getByText(names[1]).waitFor()
+  assert.equal(new URL(page.url()).pathname, userPath)
+  await page.reload()
+  await page.locator('.message-bubble').getByText(names[1], { exact: true }).waitFor()
+  await page.goto('http://localhost' + groupPath)
+  await page.locator('[data-message-id="nudge"]').waitFor()
   await page.locator('#detail-panel').waitFor()
   await checkAvatars(avatarUrl, 2)
   const notice = page.locator('[data-message-id="nudge"]')
@@ -139,7 +162,9 @@ try {
   await shot('dark')
   await page.locator('#theme-toggle').click()
   await page.setViewportSize({ width: 390, height: 844 })
+  await page.locator('#mobile-back-button').click()
   await page.locator('#chat-panel').waitFor({ state: 'hidden' })
+  assert.equal(new URL(page.url()).pathname, '/')
   await page.locator('.phone-profile img').waitFor()
   await shot('mobile-list')
   await list.locator('button').last().click()
@@ -176,8 +201,21 @@ try {
   await page.locator('#detail-panel').waitFor()
   await page.goBack()
   await page.locator('#detail-panel').waitFor({ state: 'hidden' })
+  assert.equal(new URL(page.url()).pathname, groupPath)
+  assert.equal(await page.locator('#message-input').inputValue(), '未发送的草稿')
   await page.goBack()
   await list.waitFor()
+  assert.equal(new URL(page.url()).pathname, '/')
+  await page.goForward()
+  await page.locator('#chat-title').getByText(names[0]).waitFor()
+  await page.goto('http://localhost' + userPath)
+  await page.locator('#chat-title').getByText(names[1]).waitFor()
+  await page.locator('#mobile-back-button').click()
+  await list.waitFor()
+  assert.equal(new URL(page.url()).pathname, '/')
+  await page.goto('http://localhost/users/not-found')
+  await page.locator('#toast.error').filter({ hasText: '找不到该会话' }).waitFor()
+  assert.equal(new URL(page.url()).pathname, '/')
   for (const width of [320, 760, 761, 1024, 1100, 1101, 1600]) {
     await page.setViewportSize({ width, height: 700 })
     await page.waitForFunction(width => document.querySelector('#app-shell > div > div').clientWidth === width, width)

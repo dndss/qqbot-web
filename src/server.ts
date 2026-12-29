@@ -1558,7 +1558,8 @@ const mimeTypes: Record<string, string> = {
 
 async function serveStatic(response: ServerResponse, pathname: string): Promise<void> {
   if (pathname === '/favicon.ico') pathname = '/favicon.svg'
-  const requested = pathname === '/' ? 'index.html' : pathname.slice(1)
+  const isChatPath = /^\/(?:users|groups)\/[^/]+\/?$/.test(pathname)
+  const requested = pathname === '/' || isChatPath ? 'index.html' : pathname.slice(1)
   const safePath = normalize(requested).replace(/^(\.\.[/\\])+/, '')
   const path = pathname === '/vendor/markdown-it.js'
     ? fileURLToPath(import.meta.resolve('markdown-it/browser'))

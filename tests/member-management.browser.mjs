@@ -149,7 +149,7 @@ try {
   await page.locator('.message-row[data-message-id="admin"] .message-avatar').click({ button: 'right' })
   assert.equal(await page.locator('#context-menu').getByText('移出群聊…', { exact: true }).count(), 0)
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.reload()
+  await page.goto(new URL('/', page.url()).href)
   await select('资料昵称')
   await page.locator('#chat-type').click()
   await page.locator('#refresh-bot-state').getByText('刷新资料', { exact: true }).waitFor()
