@@ -205,7 +205,7 @@ const messageBadgeLabels = {
 }
 
 const mediaTypeRules = {
-  image: { label: '图片', extensions: ['png', 'jpg'], softLimitMb: 20 },
+  image: { label: '图片', extensions: ['png', 'jpg', 'jpeg'], softLimitMb: 20 },
   video: { label: '视频', extensions: ['mp4'], softLimitMb: 30 },
   audio: { label: '语音', extensions: ['silk', 'mp3', 'wav', 'ogg'], softLimitMb: 20 },
   file: { label: '文件', extensions: null, softLimitMb: 200 },
@@ -932,7 +932,7 @@ function attachTransferredFile(files, imagesOnly = false) {
   const extension = file.name.split('.').pop()?.toLowerCase()
   const type = Object.keys(mediaTypeRules).find((key) => mediaTypeRules[key].extensions?.includes(extension)) ?? 'file'
   if (imagesOnly && type !== 'image') {
-    showToast('粘贴图片仅支持 PNG 或 JPG', true)
+    showToast(`粘贴图片仅支持 ${mediaTypeRules.image.extensions.join(' / ').toUpperCase()}`, true)
     return
   }
   try {
@@ -2685,13 +2685,14 @@ elements.composer.addEventListener('submit', async (event) => {
       const conversation = state.conversations.find((item) => item.id === conversationId)
       if (!conversation) throw new Error('会话不存在')
       const replyTarget = state.replyTarget ? { ...state.replyTarget } : undefined
-      const params = new URLSearchParams({ type, filename: mediaFile.name })
+      const mediaType = type === 'text' ? 'image' : type
+      const filename = mediaType === 'image' ? mediaFile.name.replace(/\.jpeg$/i, '.jpg') : mediaFile.name
+      const params = new URLSearchParams({ type, filename })
       if (type === 'text' && content) params.set('content', content)
       if (replyTarget) {
         params.set('replyMessageId', replyTarget.messageId)
         params.set('quote', String(replyTarget.quote))
       }
-      const mediaType = type === 'text' ? 'image' : type
       const mediaLabel = mediaTypeRules[mediaType]?.label || '文件'
       const queueIsBusy = state.uploadQueues.has(conversationId)
       const temporaryId = `upload-${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -2704,7 +2705,7 @@ elements.composer.addEventListener('submit', async (event) => {
         direction: 'outgoing',
         senderId: state.status.selfId || 'bot',
         senderName: '机器人',
-        content: [content, `[${mediaLabel}：${mediaFile.name}]`].filter(Boolean).join(' '),
+        content: [content, `[${mediaLabel}：${filename}]`].filter(Boolean).join(' '),
         ...(quotedMessage?.msgIdx ? { refMsgIdx: quotedMessage.msgIdx } : {}),
         timestamp: Date.now(),
         status: 'pending',

@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { Bot, type Message, RawMessageType, ReceiverMode, segment } from 'qq-official-bot'
 import { MediaCache } from './media-cache.ts'
 import { enrichPageImages } from './image-alternatives.ts'
-import { handleMediaRequest } from './media-download.ts'
+import { handleMediaRequest, openMediaSource } from './media-download.ts'
 import { imageMetadata, messageElementUrl, normalizeMediaPart } from './message-media.ts'
 import { QrLoginError, waitForQrLogin } from './qr-login.ts'
 import { checkForUpdates, performUpdate, type UpdateProgress, type UpdateResult } from './update.ts'
@@ -673,7 +673,7 @@ interface SendMessageInput {
 type MediaMessageType = NonNullable<SendMessageInput['media']>['type']
 
 const mediaUploadLimits: Record<MediaMessageType, { label: string; extensions?: string[]; hardLimit: number }> = {
-  image: { label: '图片', extensions: ['.png', '.jpg'], hardLimit: 200 * 1024 * 1024 },
+  image: { label: '图片', extensions: ['.png', '.jpg', '.jpeg'], hardLimit: 200 * 1024 * 1024 },
   video: { label: '视频', extensions: ['.mp4'], hardLimit: 200 * 1024 * 1024 },
   audio: { label: '语音', extensions: ['.silk', '.mp3', '.wav', '.ogg'], hardLimit: 200 * 1024 * 1024 },
   file: { label: '文件', hardLimit: 200 * 1024 * 1024 },
@@ -683,8 +683,9 @@ function isMediaMessageType(value: string): value is MediaMessageType {
   return ['image', 'video', 'audio', 'file'].includes(value)
 }
 
-function safeUploadName(value: string): string {
-  return value.split(/[/\\]/).pop()?.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 255) || 'file'
+function safeUploadName(type: MediaMessageType, value: string): string {
+  const name = value.split(/[/\\]/).pop()?.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 255) || 'file'
+  return type === 'image' ? name.replace(/\.jpeg$/i, '.jpg') : name
 }
 
 function validateMediaName(type: MediaMessageType, name: string): void {
@@ -744,6 +745,17 @@ async function receiveMediaUpload(request: IncomingMessage, type: MediaMessageTy
   }
 }
 
+// 保留原始 URL（包括签名参数），仅将上传给 QQ 的临时文件命名为 .jpg。
+async function downloadJpegForUpload(url: URL): Promise<string> {
+  const response = await openMediaSource(url, AbortSignal.timeout(120_000))
+  try {
+    if (response.statusCode !== 200) throw new Error(`读取 JPEG 图片失败（HTTP ${response.statusCode}）`)
+    return await receiveMediaUpload(response, 'image', 'image.jpg')
+  } finally {
+    response.destroy()
+  }
+}
+
 async function sendMessage(
   conversation: Conversation,
   input: SendMessageInput,
@@ -756,23 +768,31 @@ async function sendMessage(
   if (input.reply && !replyTarget) throw new Error('回复的消息不存在')
   if (input.reply?.quote && !replyTarget?.msgIdx) throw new Error('该消息没有引用索引，无法引用回复')
   const source = replyTarget ? { id: replyTarget.id, msg_idx: replyTarget.msgIdx } : undefined
-  const sendable = input.type === 'markdown'
-    ? segment.markdown(input.content)
-    : [
-        ...(input.content ? [segment.text(input.content)] : []),
-        ...(input.media ? [segment[input.media.type](
-          input.media.source,
-          input.media.name ? { name: input.media.name } : undefined,
-        )] : []),
-      ]
+  const imageUrl = input.media?.type === 'image' && !input.media.local ? new URL(input.media.source) : undefined
+  const jpegPath = imageUrl && /\.jpeg$/i.test(decodeURIComponent(imageUrl.pathname))
+    ? await downloadJpegForUpload(imageUrl) : undefined
   let result: { id?: string; timestamp?: number; ext_info?: { ref_idx?: string } }
-  switch (conversation.type) {
-    case 'private':
-      result = await instance.sendPrivateMessage(conversation.targetId, sendable, source, { quote: input.reply?.quote === true })
-      break
-    case 'group':
-      result = await instance.sendGroupMessage(conversation.targetId, sendable, source, { quote: input.reply?.quote === true })
-      break
+  try {
+    if (jpegPath && (bot !== instance || accountId !== store.getActiveAccount()?.id)) throw new Error('Bot 账号已切换，请重新操作')
+    const sendable = input.type === 'markdown'
+      ? segment.markdown(input.content)
+      : [
+          ...(input.content ? [segment.text(input.content)] : []),
+          ...(input.media ? [segment[input.media.type](
+            jpegPath ?? input.media.source,
+            input.media.name ? { name: input.media.name } : undefined,
+          )] : []),
+        ]
+    switch (conversation.type) {
+      case 'private':
+        result = await instance.sendPrivateMessage(conversation.targetId, sendable, source, { quote: input.reply?.quote === true })
+        break
+      case 'group':
+        result = await instance.sendGroupMessage(conversation.targetId, sendable, source, { quote: input.reply?.quote === true })
+        break
+    }
+  } finally {
+    if (jpegPath) await unlink(jpegPath).catch(() => undefined)
   }
 
   const localImage = input.media?.type === 'image' && input.media.local ? input.media : undefined
@@ -1392,7 +1412,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
       const contentType = String(request.headers['content-type'] ?? '')
       const uploadedMediaType = requestedType === 'text' ? 'image' : requestedType
       if (isMediaMessageType(uploadedMediaType) && !contentType.includes('application/json')) {
-        const name = safeUploadName(String(url.searchParams.get('filename') ?? ''))
+        const name = safeUploadName(uploadedMediaType, String(url.searchParams.get('filename') ?? ''))
         validateMediaName(uploadedMediaType, name)
         const content = requestedType === 'text' ? String(url.searchParams.get('content') ?? '').trim() : ''
         if (content.length > 2000) throw new Error('消息不能超过 2000 个字符')
@@ -1426,11 +1446,11 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
       let media: SendMessageInput['media']
       if (isMediaMessageType(messageType)) {
         const source = validateMediaUrl(messageType, content)
-        const name = safeUploadName(String(payload.name ?? decodeURIComponent(new URL(source).pathname)))
+        const name = safeUploadName(messageType, String(payload.name ?? decodeURIComponent(new URL(source).pathname)))
         media = { type: messageType, source, name }
       } else if (messageType === 'text' && String(payload.imageUrl ?? '').trim()) {
         const source = validateMediaUrl('image', String(payload.imageUrl).trim())
-        const name = safeUploadName(String(payload.imageName ?? decodeURIComponent(new URL(source).pathname)))
+        const name = safeUploadName('image', String(payload.imageName ?? decodeURIComponent(new URL(source).pathname)))
         media = { type: 'image', source, name }
       }
       if (!content && !media) throw new Error('消息内容不能为空')

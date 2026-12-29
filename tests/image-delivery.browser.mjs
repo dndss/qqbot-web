@@ -120,8 +120,10 @@ try {
   await row.locator('.message-image').click()
   const preview = page.locator('#lightbox-image')
   const stage = page.locator('#lightbox-stage')
+  // decode() can resolve before the load handler fits the image to the stage.
+  const waitForFit = () => page.waitForFunction(() => document.querySelector('#lightbox-image').style.width !== '')
   assert.ok((await preview.getAttribute('src')).includes('sameContent'))
-  await preview.evaluate(img => img.decode())
+  await waitForFit()
   assert.deepEqual(await stage.boundingBox(), { x: 0, y: 0, width: 1080, height: 840 })
   const fitted = { x: 0, y: 150, width: 1080, height: 540 }
   assert.deepEqual(await preview.boundingBox(), fitted)
@@ -152,7 +154,7 @@ try {
   await page.locator('#forward-list img[src*="newNested"]').evaluate(img => img.decode())
   assert.equal(lookups.at(-1), 2)
   await page.locator('#forward-list img[src*="newNested"]').click()
-  await preview.evaluate(img => img.decode())
+  await waitForFit()
   assert.deepEqual(await preview.boundingBox(), { x: 330, y: 0, width: 420, height: 840 })
   await page.setViewportSize({ width: 390, height: 720 })
   await page.waitForFunction(() => document.querySelector('#lightbox-image').getBoundingClientRect().width === 360)

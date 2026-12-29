@@ -376,7 +376,22 @@ try {
   await composer.getByAltText('待发送图片预览').waitFor()
   assert.equal(await attachmentMenu.isVisible(), false)
   assert.equal(await composer.locator('#media-file-name').textContent(), 'preview.png')
+  assert.ok((await composer.locator('#media-file').getAttribute('accept')).split(',').includes('.jpeg'))
   await composer.getByRole('button', { name: '移除附件' }).click()
+  for (const action of ['paste', 'drop']) {
+    await narrowInput.evaluate(async (input, action) => {
+      const canvas = document.createElement('canvas')
+      const jpeg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg'))
+      const transfer = new DataTransfer()
+      transfer.items.add(new File([jpeg], '照片.JPEG', { type: 'image/jpeg' }))
+      input.dispatchEvent(action === 'paste'
+        ? new ClipboardEvent('paste', { clipboardData: transfer })
+        : new DragEvent('drop', { dataTransfer: transfer, bubbles: true }))
+    }, action)
+    await composer.getByAltText('待发送图片预览').evaluate(img => img.decode())
+    assert.equal(await composer.locator('#media-file-name').textContent(), '照片.JPEG')
+    await composer.getByRole('button', { name: '移除附件' }).click()
+  }
   assert.equal((await composer.boundingBox()).height, restHeight)
   const quoteButton = row('message-440').getByRole('button', { name: '操作 Test sender 的消息' })
   await quoteButton.scrollIntoViewIfNeeded()

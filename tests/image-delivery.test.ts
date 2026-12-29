@@ -9,7 +9,7 @@ import { basename, dirname, extname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { test, type TestContext } from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { ImageService, MessageEvent, parseImageUrl } from 'qq-official-bot'
+import { ImageService, MessageBuilder, MessageEvent, parseImageUrl, segment } from 'qq-official-bot'
 import { cacheForwardImages, normalizeForwardData, parseForwardText } from '../src/forward-message.ts'
 import { enrichPageImages } from '../src/image-alternatives.ts'
 import { imageMetadata, messageElementUrl } from '../src/message-media.ts'
@@ -336,27 +336,40 @@ test('saveOutgoingImages controls local copies and cleans temporary uploads on s
   const mediaCache = new MediaCache(dir)
   let sequence = 0
   let fail = false
+  const bytes = Buffer.from([255, 216, 255, 0])
+  const url = 'https://example.org/photo.jpeg?size=large'
   const context = {
     dataDirectory: dir, applicationDirectory: dir, process: { env: {} }, saveOutgoingImages: true,
     store, mediaCache, handleMediaRequest: async () => false, publish() {}, connectionState: 'connected',
-    bot: { async sendGroupMessage() {
+    openMediaSource: async (source: URL) => {
+      assert.equal(source.href, url)
+      return Object.assign(Readable.from([bytes]), { statusCode: 200, headers: {} })
+    },
+    bot: { async sendGroupMessage(_id: string, parts: Parameters<MessageBuilder['build']>[0]) {
+      const { filePayload } = await new MessageBuilder('test').build(parts)
+      assert.equal(filePayload.file_type, 1)
+      const path = filePayload.local_path!
+      assert.equal(extname(path), '.jpg')
+      assert.equal(extname(filePayload.file_name || basename(path)), '.jpg')
+      assert.deepEqual(await readFile(path), bytes)
       if (fail) throw new Error('failed upload')
       return { id: 'out-' + ++sequence }
     } },
-    segment: { image: (path: string) => path, text: (text: string) => text },
-    readFile, mkdir, open, unlink, extname, join, randomUUID, Buffer,
+    segment,
+    readFile, mkdir, open, unlink, extname, join, randomUUID, Buffer, URL, AbortSignal,
   }
   const functions = section('async function loadServerConfig(', 'const { host, port, imageDelivery')
     + section('interface SendMessageInput', 'async function recallMessage(')
-    + section('function sendJson(', 'async function readJson(')
+    + section('function sendJson(', 'async function handleQrLogin(')
     + section('async function handleApi(', 'const mimeTypes')
-  const api = runInNewContext(stripTypeScriptTypes(functions) + '\n({ handleApi, loadServerConfig })', context)
-  const upload = async () => {
-    const req = Object.assign(Readable.from([Buffer.from([255, 216, 255, 0])]), {
+  const api = runInNewContext(stripTypeScriptTypes(functions) + '\n({ handleApi, loadServerConfig, safeUploadName })', context)
+  const res = { writeHead(status: number) { assert.equal(status, 201) }, end() {} }
+  const upload = async (filename = 'image.jpg') => {
+    const req = Object.assign(Readable.from([bytes]), {
       method: 'POST', headers: { 'content-type': 'image/jpeg' },
     })
-    const res = { writeHead(status: number) { assert.equal(status, 201) }, end() {} }
-    const endpoint = new URL('http://localhost/api/conversations/group%3Aroom/messages?type=text&filename=image.jpg&content=test')
+    const endpoint = new URL('http://localhost/api/conversations/group%3Aroom/messages?type=text&content=test')
+    endpoint.searchParams.set('filename', filename)
     await api.handleApi(req, res, endpoint)
     return (await store.getMessage(conversation.id, 'out-' + sequence))?.parts?.[1]
   }
@@ -373,6 +386,20 @@ test('saveOutgoingImages controls local copies and cleans temporary uploads on s
   context.saveOutgoingImages = true
   const sent = await upload()
   assert.ok(sent?.type === 'image' && sent.localUrl?.startsWith('/media/' + id + '/'))
+  const jpeg = await upload('照片.JPEG')
+  assert.ok(jpeg?.type === 'image' && jpeg.name === '照片.jpg' && jpeg.localUrl === sent.localUrl)
+  assert.equal(api.safeUploadName('file', '照片.jpeg'), '照片.jpeg')
+  const sendUrl = async () => {
+    const req = Object.assign(Readable.from([JSON.stringify({ type: 'image', content: url })]), {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+    })
+    await api.handleApi(req, res, new URL('http://localhost/api/conversations/group%3Aroom/messages'))
+    return (await store.getMessage(conversation.id, 'out-' + sequence))?.parts?.[0]
+  }
+  assert.deepEqual(await sendUrl(), { type: 'image', name: 'photo.jpg', url })
+  assert.deepEqual(await readdir(join(dir, 'tmp')), [])
+  fail = true
+  await assert.rejects(sendUrl(), /failed upload/)
   assert.deepEqual(await readdir(join(dir, 'tmp')), [])
 })
 
