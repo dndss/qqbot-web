@@ -72,11 +72,15 @@ pnpm start --connect
 
 直接用 Node.js 启动时执行 `node src/server.ts --connect`。服务开始监听后会自动发起一次连接，无需打开浏览器。未选择账号时可在工作台扫码登录或手动配置。连接失败时工作台仍可访问，点击「连接」即可重试。
 
-### 手动更新
+### 手动更新与重启
 
-打开「机器人设置」中的「Web 工作台更新」区域，点击「检查更新」可获取 GitHub `origin/main` 的最新状态。确认有更新后点击「一键更新」，服务端会在 Web 项目目录依次执行 `git pull --ff-only origin main` 和 `pnpm install`。Git 拉取失败时会停止后续依赖安装，工作区存在未提交修改时页面会给出提示。更新完成后请重启 Web 服务，使新的服务端代码和依赖生效。
+打开「机器人设置」中的「Web 工作台更新」区域，点击「检查更新」可获取 GitHub `origin/main` 的最新状态。确认有更新后点击「一键更新」，服务端会在 Web 项目目录依次执行 `git pull --ff-only origin main` 和 `pnpm install`。Git 拉取失败时会停止后续依赖安装，工作区存在未提交修改时页面会给出提示。更新完成后，点击「重启服务」使新的服务端代码和依赖生效。
 
-检查更新要求 `origin` 指向 GitHub 仓库，并且远程存在 `main` 分支。当前本地分支无需单独配置 upstream。工作台没有访问密码，更新接口也应当只暴露给可信设备。
+也可以单独点击「重启服务」。请先保存草稿和设置。确认后，工作台会断开连接、等待正在处理的消息写入，再启动新的 Web 服务。原来已连接或正在连接的机器人会尝试重连，已断开的保持断开。发起重启的页面会在新服务就绪后自动刷新。如果修改了监听地址或端口，请改用新地址访问。
+
+首次从旧版本升级到支持网页重启的版本时，需要先在终端停止旧服务并重新执行一次 `pnpm start`。日常仍可在原终端按 Ctrl+C 停止工作台。
+
+检查更新要求 `origin` 指向 GitHub 仓库，并且远程存在 `main` 分支。当前本地分支无需单独配置 upstream。工作台没有访问密码，更新和重启接口也应当只暴露给可信设备。
 
 ### 登录机器人
 
@@ -141,6 +145,7 @@ node tests/kuikly.browser.mjs
 # 安装了 Playwright WebKit 时，可另测 WebKit
 node tests/kuikly.browser.mjs --webkit
 node tests/member-management.browser.mjs
+node tests/restart.browser.mjs
 node tests/message-reference.browser.mjs
 ```
 

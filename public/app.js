@@ -38,6 +38,8 @@ const state = {
   update: {
     check: null,
     checking: false,
+    restarting: false,
+    restartError: '',
     operation: { state: 'idle', phase: null, message: '', startedAt: null, finishedAt: null },
   },
   desktopDetailOpen: true,
@@ -1900,10 +1902,18 @@ function updateCheckDetail(result) {
 function renderUpdateControls() {
   const check = state.update.check
   const operation = state.update.operation
-  const running = operation.state === 'running' || state.update.checking
+  const running = operation.state === 'running' || state.update.checking || state.update.restarting
   const available = Boolean(check?.ok && check.canUpdate)
   elements.checkUpdateButton.disabled = running
   elements.applyUpdateButton.disabled = running || !available
+  elements.restartServiceButton.disabled = running
+  elements.restartServiceButton.className = operation.state === 'completed' ? 'primary-button' : 'secondary-button'
+  if (state.update.restarting || state.update.restartError) {
+    elements.updateState.textContent = state.update.restarting ? '重启中…' : '重启失败'
+    elements.updateState.className = state.update.restarting ? 'update-state' : 'update-state error'
+    elements.updateDetail.textContent = state.update.restartError || '正在等待 Web 服务恢复，随后会自动刷新本页。'
+    return
+  }
   if (operation.state === 'running') {
     elements.updateState.textContent = operation.message || '更新中…'
     elements.updateState.className = 'update-state'
@@ -1915,9 +1925,16 @@ function renderUpdateControls() {
     elements.updateState.className = 'update-state'
     return
   }
+  if (operation.state === 'completed' && (!check || (check.ok && !available))) {
+    elements.updateState.textContent = '等待重启'
+    elements.updateState.className = 'update-state'
+    elements.updateDetail.textContent = '更新完成，点击「重启服务」使新版本生效。'
+    return
+  }
   if (!check) {
     elements.updateState.textContent = '尚未检查'
     elements.updateState.className = 'update-state'
+    elements.updateDetail.textContent = ''
     return
   }
   elements.updateState.textContent = check.ok ? (available ? `有 ${check.behind} 个更新` : '已是最新') : '检查失败'
@@ -1939,7 +1956,8 @@ function renderUpdateLog(result) {
 }
 
 async function refreshUpdateInfo(showError = true) {
-  if (state.update.checking || state.update.operation.state === 'running') return
+  if (state.update.checking || state.update.restarting || state.update.operation.state === 'running') return
+  state.update.restartError = ''
   state.update.checking = true
   renderUpdateControls()
   try {
@@ -1955,7 +1973,8 @@ async function refreshUpdateInfo(showError = true) {
 }
 
 async function runManualUpdate() {
-  if (state.update.operation.state === 'running') return
+  if (state.update.restarting || state.update.operation.state === 'running') return
+  state.update.restartError = ''
   if (!state.update.check?.canUpdate) {
     await refreshUpdateInfo()
     if (!state.update.check?.canUpdate) return
@@ -1975,7 +1994,7 @@ async function runManualUpdate() {
     }
     renderUpdateLog(result)
     if (result.ok) {
-      showToast('更新完成，请重启 Web 服务')
+      showToast('更新完成，点击「重启服务」使新版本生效')
       state.update.check = null
     } else {
       showToast(result.message || '更新失败', true)
@@ -1995,8 +2014,40 @@ async function runManualUpdate() {
   }
 }
 
+async function restartService() {
+  if (elements.restartServiceButton.disabled) return
+  if (!window.confirm('确定重启 Web 服务吗？所有设备会短暂断开，已连接的机器人将尝试重连。本页会自动刷新，未保存的内容将丢失。')) return
+  state.update.restarting = true
+  state.update.restartError = ''
+  renderUpdateControls()
+  try {
+    const { instanceId } = await api('/api/update/restart', {
+      method: 'POST', headers: { 'X-Workbench-Action': 'restart' }, signal: AbortSignal.timeout(10000),
+    })
+    if (!instanceId) throw new Error('服务未确认重启请求，请检查服务端版本。')
+    const deadline = Date.now() + 60000
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 1000))
+      const status = await api('/api/update/status', {
+        cache: 'no-store', signal: AbortSignal.timeout(3000),
+      }).catch(() => null)
+      if (status?.instanceId && status.instanceId !== instanceId) {
+        window.location.reload()
+        return
+      }
+    }
+    throw new Error('等待重启超时，请检查服务端日志和监听地址，必要时手动执行 pnpm start。')
+  } catch (error) {
+    state.update.restarting = false
+    state.update.restartError = error.status === 404 ? '当前服务尚不支持重启，请先在终端手动重启一次。'
+      : error instanceof TypeError || error.name === 'TimeoutError' ? '未收到重启确认，请刷新页面查看服务状态。' : error.message
+    renderUpdateControls()
+  }
+}
+
 elements.checkUpdateButton.addEventListener('click', () => { void refreshUpdateInfo() })
 elements.applyUpdateButton.addEventListener('click', () => { void runManualUpdate() })
+elements.restartServiceButton.addEventListener('click', () => { void restartService() })
 
 renderUpdateControls()
 

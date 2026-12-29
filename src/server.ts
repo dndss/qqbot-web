@@ -10,6 +10,7 @@ import { handleMediaRequest } from './media-download.ts'
 import { imageMetadata, messageElementUrl, normalizeMediaPart } from './message-media.ts'
 import { QrLoginError, waitForQrLogin } from './qr-login.ts'
 import { checkForUpdates, performUpdate, type UpdateProgress, type UpdateResult } from './update.ts'
+import { restart, restartConnected, supervise } from './supervisor.ts'
 import {
   cacheForwardImages,
   hasUncachedForwardImages,
@@ -21,6 +22,11 @@ import type { Conversation, ConversationType, ForwardMessagePart, GroupBotState,
 
 type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error'
 
+if (!process.send || process.env.WEB_QQ_SUPERVISED !== '1') {
+  process.exit(await supervise(new URL(import.meta.url), process.argv.slice(2)))
+}
+
+const instanceId = randomUUID()
 const applicationDirectory = fileURLToPath(new URL('..', import.meta.url))
 const publicDirectory = join(applicationDirectory, 'public')
 const dataDirectory = join(applicationDirectory, 'data')
@@ -1113,7 +1119,24 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
   }
 
   if (url.pathname === '/api/update/status' && request.method === 'GET') {
-    sendJson(response, 200, updateState)
+    sendJson(response, 200, { ...updateState, instanceId })
+    return true
+  }
+
+  if (url.pathname === '/api/update/restart' && request.method === 'POST') {
+    const site = request.headers['sec-fetch-site']
+    if ((site && site !== 'same-origin') || request.headers['x-workbench-action'] !== 'restart') {
+      sendJson(response, 403, { error: '请从工作台发起重启' })
+      return true
+    }
+    if (updatePromise || shuttingDown) {
+      sendJson(response, 409, { error: updatePromise ? '更新正在进行中，请稍候。' : '服务正在关闭' })
+      return true
+    }
+    const reconnect = connectionState === 'connected' || connectionState === 'connecting'
+    response.setHeader('Connection', 'close')
+    sendJson(response, 202, { instanceId })
+    void stopService(reconnect ? restartConnected : restart)
     return true
   }
 
@@ -1560,6 +1583,7 @@ async function serveMedia(response: ServerResponse, pathname: string): Promise<v
 const server = createServer(async (request, response) => {
   try {
     if (shuttingDown) {
+      response.setHeader('Connection', 'close')
       sendJson(response, 503, { error: '服务正在关闭' })
       return
     }
@@ -1579,6 +1603,7 @@ const server = createServer(async (request, response) => {
   }
 })
 
+if (!process.connected) process.exit(0)
 server.listen(port, host, async () => {
   console.log(`QQ 官方机器人 Web 工作台已启动：http://${host}:${port}`)
   if (shuttingDown || !process.argv.slice(2).includes('--connect')) return
@@ -1607,6 +1632,7 @@ function shutdown(): Promise<void> {
     const errors: unknown[] = []
     for (const client of sseClients) {
       try {
+        client.shouldKeepAlive = false
         client.end()
       } catch (error) {
         errors.push(error)
@@ -1630,13 +1656,18 @@ function shutdown(): Promise<void> {
   return shutdownPromise
 }
 
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, () => {
-    if (shuttingDown) return
-    void shutdown().then(() => process.exit(0), (error) => {
-      const errors = error instanceof AggregateError ? error.errors : [error]
-      for (const failure of errors) console.error(`[Shutdown] ${errorMessage(failure)}`)
-      process.exit(1)
-    })
-  })
+async function stopService(exitCode: number) {
+  if (shuttingDown) return
+  try {
+    await shutdown()
+  } catch (error) {
+    const errors = error instanceof AggregateError ? error.errors : [error]
+    for (const failure of errors) console.error(`[Shutdown] ${errorMessage(failure)}`)
+    if (!exitCode) exitCode = 1
+  }
+  process.exit(exitCode)
+}
+
+for (const signal of ['SIGINT', 'SIGTERM', 'disconnect'] as const) {
+  process.on(signal, () => { void stopService(0) })
 }

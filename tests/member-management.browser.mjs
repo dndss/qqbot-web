@@ -31,6 +31,7 @@ let removalCalls = 0
 let releaseRemoval
 const removalGate = new Promise((resolve) => { releaseRemoval = resolve })
 const context = {
+  instanceId: 'test-instance',
   store, botAccountId: account.id, connectionState: 'connected', connectionOperation: 1, shuttingDown: false,
   updateState: { state: 'idle', phase: null, message: '', startedAt: null, finishedAt: null },
   bot: {

@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
+import { restart, restartConnected } from '../src/supervisor.ts'
 
 // Execute the real server functions without its data initialization or HTTP listener.
 const source = await readFile(new URL('../src/server.ts', import.meta.url), 'utf8')
@@ -337,6 +338,33 @@ test('disconnect failure is visible and shutdown closes SSE and waits for messag
   assert.equal(closed, 1)
   assert.equal(instances[0].stopCalls, 1)
   assert.equal(context.sseClients.size, 0)
+})
+
+test('restart waits for bot cleanup, preserves the connection choice and excludes updates and duplicate requests', async () => {
+  const routes = stripTypeScriptTypes(source.slice(source.indexOf('async function handleApi('), source.indexOf('const mimeTypes:')))
+  const { context, api, instances, exits } = fixture()
+  await api.connectBot()
+  const stopped = deferred()
+  instances[0].stop = () => stopped.promise
+  const responses: number[] = []
+  const scope = Object.assign(context, {
+    restart, restartConnected, instanceId: 'test', updatePromise: Promise.resolve() as Promise<void> | null,
+    handleMediaRequest: async () => false,
+    sendJson: (_response: unknown, status: number) => responses.push(status),
+  })
+  const handleApi = runInNewContext(routes + '\nhandleApi', scope)
+  const request = () => handleApi({ method: 'POST', headers: { 'x-workbench-action': 'restart' } },
+    { setHeader() {} }, new URL('http://localhost/api/update/restart'))
+  await request()
+  assert.equal(context.shuttingDown, false)
+  scope.updatePromise = null
+  await request()
+  await request()
+  assert.deepEqual(responses, [409, 202, 409])
+  assert.deepEqual(exits, [])
+  stopped.resolve()
+  await context.shutdownPromise
+  assert.deepEqual(exits, [restartConnected])
 })
 
 test('registered signal handlers are idempotent and report cleanup failure through a nonzero exit', async () => {
