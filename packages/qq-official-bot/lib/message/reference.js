@@ -5,11 +5,12 @@ exports.parseForwardReference = parseForwardReference;
 exports.parseReferenceMessage = parseReferenceMessage;
 const attachment_1 = require("./attachment");
 const image_1 = require("./image");
+const gateway_1 = require("./gateway");
 const MAX_LENGTH = 64 * 1024;
 const MAX_DEPTH = 16;
 const MAX_NODES = 100;
 function record(value) {
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+    return (0, gateway_1.isRecord)(value) ? value : undefined;
 }
 function dedent(content) {
     const lines = content.split('\n');
@@ -29,15 +30,16 @@ function directNode(element, text) {
     if (Array.isArray(element.attachments)) {
         for (const value of element.attachments.slice(0, MAX_NODES)) {
             const item = record(value);
-            if (!item || !/^image\//i.test(item.content_type) || typeof item.url !== 'string')
+            if (!item || !(0, gateway_1.mimeType)(item.content_type).startsWith('image/') || typeof item.url !== 'string')
                 continue;
-            const url = text(item.url.startsWith('http') ? item.url : 'https://' + item.url);
+            const url = text((0, gateway_1.mediaUrl)(item.url));
             const imageInfo = (0, image_1.parseImageUrl)(url);
             attachments.push({
                 index: attachments.length + 1, type: 'image', raw_type: '图片', url,
                 ...(typeof item.filename === 'string' ? { file_name: text(item.filename) } : {}),
                 ...(Number.isSafeInteger(item.width) && item.width > 0 ? { width: item.width } : {}),
                 ...(Number.isSafeInteger(item.height) && item.height > 0 ? { height: item.height } : {}),
+                ...(Number.isSafeInteger(item.size) && item.size >= 0 ? { size: item.size } : {}),
                 ...(imageInfo ? { imageInfo } : {}),
             });
         }
@@ -121,7 +123,7 @@ function parseForwardReference(content) {
 }
 /** 解析 message_type=103 的引用快照，不推测或重写消息 ID。 */
 function parseReferenceMessage(payload) {
-    if (Number(payload.message_type) !== 103)
+    if ((0, gateway_1.rawMessageType)(payload.message_type) !== gateway_1.RawMessageType.Reference)
         return;
     const elements = Array.isArray(payload.msg_elements) ? payload.msg_elements : [];
     const parallel = record(payload.parallel_message);
@@ -149,10 +151,21 @@ function parseReferenceMessage(payload) {
         const normalized = content.replace(/\r\n/g, '\n').replace(/\n+$/, '');
         if (/^=== 消息 \d+ ===(?:\n|$)/.test(normalized)) {
             const parsed = parseSections(normalized, false, 0, budget);
-            if (parsed)
-                nodes.push(...parsed);
-            else
+            if (!parsed) {
                 unparsed.push(content);
+                continue;
+            }
+            // 单条预览的元数据属于这一条，不能分配给多个独立节点。
+            if (parsed.length === 1) {
+                const node = parsed[0];
+                if (direct.msg_idx)
+                    node.msg_idx = direct.msg_idx;
+                if (direct.attachments) {
+                    const urls = new Set(direct.attachments.map(item => item.url));
+                    node.attachments = direct.attachments.concat((node.attachments || []).filter(item => !urls.has(item.url)));
+                }
+            }
+            nodes.push(...parsed);
         }
         else if (direct.attachments || element.message_type !== undefined || typeof element.msg_idx === 'string') {
             if (budget.remaining-- <= 0) {

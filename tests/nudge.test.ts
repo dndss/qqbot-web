@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { MessageEvent } from 'qq-official-bot'
+import { MessageEvent, RawMessageType } from 'qq-official-bot'
 import { enrichPageImages } from '../src/image-alternatives.ts'
 import { JsonStore } from '../src/store.ts'
 import type { Conversation, StoredMessage } from '../src/types.ts'
@@ -26,7 +26,7 @@ test('SDK nudges reach group and C2C history, previews and live events as plain 
   const account = await store.saveAccount({ appid: 'test', secret: 'test', name: 'Test Bot' })
   const events: Array<{ conversation: Conversation; message: StoredMessage }> = []
   const handle = runInNewContext(incoming + '\nhandleIncoming', {
-    store, bot: {}, botAppid: 'test', botAccountId: account.id, enrichPageImages,
+    store, bot: {}, botAppid: 'test', botAccountId: account.id, enrichPageImages, RawMessageType,
     getGroupDetails: async () => ({ botState: { memberOpenid: 'self' } }),
     publish: (_name: string, payload: typeof events[number]) => events.push(payload),
   })
@@ -49,6 +49,7 @@ test('SDK nudges reach group and C2C history, previews and live events as plain 
   assert.equal(events[0].conversation.unread, 1)
   assert.equal(events[0].message.msgIdx, 'idx')
   const saved = await store.getMessage('group:g', 'first')
+  assert.equal(saved?.rawMessageType, RawMessageType.Nudge)
   assert.deepEqual(saved?.parts, [{ type: 'nudge', from: '林同学', action: '戳了戳', to: '你' }])
   assert.equal(saved?.content, events[0].message.content)
 
@@ -64,8 +65,11 @@ test('SDK nudges reach group and C2C history, previews and live events as plain 
   assert.equal(events[3].conversation.lastMessage, '晴天 戳了戳 你')
   await receive('missing', {}, false)
   assert.equal(events[4].message.content, '小林 戳了戳 你')
-  await receive('text', { ...fields, message_type: 0, content: '普通消息' })
+  await receive('text', { ...fields, message_type: 0, content: '普通消息', messagescene: { ext: ['msgidx=compact', 'refmsgidx=old'] } })
   assert.equal(events[5].message.content, '普通消息')
+  assert.equal(events[5].message.rawMessageType, 0)
+  assert.equal(events[5].message.msgIdx, 'compact')
+  assert.equal(events[5].message.refMsgIdx, 'old')
   assert.equal(events[5].message.parts?.[0].type, 'text')
   await receive('sparse', { author: undefined, nudge: { to: { bot: true } } })
   assert.equal(events[6].message.content, '有人 戳了戳 某人')

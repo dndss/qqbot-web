@@ -73,8 +73,9 @@ export function enrichPageImages(messages: StoredMessage[], service?: ImageServi
     if (message.reference?.image) enrich(message.reference.image, message.conversationId)
     if (message.direction !== 'incoming') continue
     const snapshot = message.quotedMessage
-    if (snapshot?.raw) {
-      const parsed = parseReferenceMessage({ message_type: 103, msg_elements: [{ content: snapshot.raw }] })
+    // 旧版可能只还原了第一层文字，仍需从原文恢复图片和嵌套引用。
+    if (snapshot?.raw && message.rawMessageType === undefined) {
+      const parsed = parseReferenceMessage({ message_type: sdk.RawMessageType.Reference, msg_elements: [{ content: snapshot.raw }] })
       if (parsed?.nodes.length && !parsed.raw) {
         message.quotedMessage = snapshot.truncated ? { ...parsed, truncated: true } : parsed
       }

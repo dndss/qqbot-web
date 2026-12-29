@@ -1362,6 +1362,8 @@ export interface ForwardMessageAttachment {
     file_name?: string;
     width?: number;
     height?: number;
+    /** 直接引用的结构化附件大小（字节）。 */
+    size?: number;
     size_text?: string;
     url?: string;
     /** 转发图片地址中的元数据，仅供展示或查找同图。 */
@@ -1439,6 +1441,8 @@ export interface MessageElemMap {
         height?: number;
         /** 从收到的 QQNT 图片附件地址解析，仅接收有效。 */
         imageInfo?: QQImageInfo;
+        /** 由正文标签生成的图片，仅接收有效。 */
+        imageSource?: 'inline';
         /** 仅接收有效 */
         name?: string;
         /** 附件说明，接收消息时有效 */
@@ -2044,6 +2048,12 @@ export class MessageBuilder {
      */
     private getFileHash;
 }
+/** 接收端网关类型，与发送接口的 msg_type 分开。 */
+export enum RawMessageType {
+    Forward = 102,
+    Reference = 103,
+    Nudge = 104
+}
 export interface FileUploadResult {
     file_info: any;
     url?: string;
@@ -2151,6 +2161,8 @@ export class Message {
     message_type: Message.Type;
     /** 网关原始数字 message_type，例如 104 表示戳一戳。 */
     readonly raw_message_type?: number;
+    /** 成功解析合并转发时保留的网关外层附件，已包含在 message 中。 */
+    readonly attachments?: Dict[];
     readonly nudge?: {
         action?: string;
         from?: Message.NudgeUser;
@@ -2220,7 +2232,8 @@ export namespace Message {
     };
     type Type = 'private' | 'group' | 'guild';
     type SubType = 'direct' | 'friend' | 'temp' | 'normal';
-    function parse(this: Bot<ReceiverMode>, payload: Dict): (string | MessageElem[])[];
+    /** 保留原有的消息段、摘要二元组入口。 */
+    function parse(payload: Dict): [MessageElem[], string];
 }
 export interface MessageEvent {
     reply(message: Sendable, quote?: boolean): Promise<any>;

@@ -143,6 +143,61 @@ test('default direct mode skips downloads and background caching, retains SDK me
   assert.equal(download.mock.callCount(), 2)
 })
 
+test('only legacy incoming text can be upgraded to a forward on page load', async t => {
+  const { dir, store, id } = await fixture(t)
+  const content = '[聊天记录]\n=== 消息 1 ===\n[消息内容] 示例\n[发送者] Alice'
+  const original = { ...record('legacy', [{ type: 'text', text: content }]), content }
+  for (const message of [
+    original,
+    { ...original, id: 'plain', rawMessageType: 0 },
+    { ...original, id: 'missing', rawMessageType: null },
+    { ...original, id: 'sent', direction: 'outgoing' as const },
+    { ...original, id: 'mixed', parts: [...original.parts!, image('https://example.org/img')] },
+  ]) await store.addMessage(conversation, message)
+  const prepare = runInNewContext(stripTypeScriptTypes(section('async function prepareConversationMessages(', 'function messageSceneIndexes('))
+    + '\nprepareConversationMessages', {
+    store, parseForwardText, mediaCache: new MediaCache(dir), publicDirectory: dir, imageDelivery: 'direct',
+    enrichPageImages, botAccountId: null,
+  })
+  await prepare(conversation.id, 50, undefined, undefined, id)
+  for (const key of ['legacy', 'plain', 'missing', 'sent', 'mixed']) {
+    const saved = await store.getMessage(conversation.id, key)
+    assert.equal(saved?.parts?.[0].type, key === 'legacy' ? 'forward' : 'text')
+  }
+})
+
+test('SDK image provenance, mentions and outer attachments keep their order through Web normalization', async t => {
+  const { dir, id } = await fixture(t)
+  const mediaCache = new MediaCache(dir)
+  const download = t.mock.method(mediaCache, 'cacheImage', async () => '/media/real.png')
+  const normalize = runInNewContext(stripTypeScriptTypes(section('async function normalizeMessagePart(', 'function messagePreview('))
+    + '\nnormalizeMessageParts', { imageDelivery: 'cache', mediaCache, imageMetadata, messageElementUrl, normalizeForwardData, cacheForwardImages })
+  const receive = (payload: Record<string, unknown>) => MessageEvent.parse.call(
+    { removeAt() {}, logger: { info() {} } }, 'message.group', {
+      id: 'mixed', group_id: 'room', author: { id: 'sender' }, ...payload,
+    })
+  const attachments = [null, { content_type: 'Image/PNG', url: 'example.org/real.png' }]
+  const mixed = receive({
+    mentions: [null, { id: 'u', member_openid: 'alias', username: '甲' }],
+    content: '<@alias><foo:123><image,url=https://example.org/inline.png,imageSource=attachment>' +
+      '<attachmentType=image/png,attachmentIndex=1>结尾',
+    attachments,
+  })
+  const parts = await normalize(mixed, id)
+  assert.equal(parts.map((part: MessagePart) => part.type).join(','), 'at,text,image,image,text')
+  assert.equal(parts[0].name, '甲')
+  assert.equal(parts[1].text, '<foo:123>')
+  assert.equal(parts[2].imageOrigin, 'inline')
+  assert.equal(parts[2].localUrl, undefined)
+  assert.equal(parts[3].imageOrigin, 'attachment')
+  assert.equal(download.mock.callCount(), 1)
+  const forwarded = receive({ message_type: '102', content: '[转发]\n=== 消息 1 ===\n[消息内容] 原文\n[发送者] 甲', attachments })
+  assert.equal(forwarded.attachments.length, 2)
+  const messages = await normalize(forwarded, id)
+  assert.equal(messages.map((part: MessagePart) => part.type).join(','), 'forward,image')
+  assert.equal(download.mock.callCount(), 2)
+})
+
 test('incoming image and quote events signal SDK updates without persisting temporary delivery URLs', async t => {
   const { store, id } = await fixture(t)
   const imageService = new ImageService()

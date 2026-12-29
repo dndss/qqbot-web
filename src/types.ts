@@ -119,6 +119,8 @@ export interface Conversation {
 
 export interface StoredMessage {
   id: string
+  /** null 表示网关未提供类型。旧记录和发出消息没有此字段。 */
+  rawMessageType?: number | null
   conversationId: string
   direction: 'incoming' | 'outgoing'
   senderId: string
@@ -173,6 +175,7 @@ export interface IncomingMessageLike extends Pick<Message, 'raw_message_type' | 
   message_scene?: {
     ext?: unknown[]
   }
+  messagescene?: { ext?: unknown[] }
   raw_message?: string
   message?: Array<{
     type?: string

@@ -28,4 +28,8 @@ test('SDK check detects stale and missing nested files even when the entry point
   assert.equal(sdkMatches(bundled, installed), false)
   await writeFile(join(installed, 'message', 'forward.js'), 'new')
   assert.equal(sdkMatches(bundled, installed), true)
+  await writeFile(join(bundled, 'index.d.ts'), 'updated declarations')
+  assert.equal(sdkMatches(bundled, installed), false)
+  await writeFile(join(installed, 'index.d.ts'), 'updated declarations')
+  assert.equal(sdkMatches(bundled, installed), true)
 })

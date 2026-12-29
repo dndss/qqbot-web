@@ -3,7 +3,7 @@ import { mkdir, open, readFile, unlink } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
-import { Bot, type Message, ReceiverMode, segment } from 'qq-official-bot'
+import { Bot, type Message, RawMessageType, ReceiverMode, segment } from 'qq-official-bot'
 import { MediaCache } from './media-cache.ts'
 import { enrichPageImages } from './image-alternatives.ts'
 import { handleMediaRequest } from './media-download.ts'
@@ -155,6 +155,7 @@ async function normalizeMessagePart(
   element: NonNullable<IncomingMessageLike['message']>[number],
   accountId: string,
 ): Promise<MessagePart | undefined> {
+  if (!element?.type) return undefined
   const type = String(element.type ?? '').toLowerCase()
   const data = element.data && typeof element.data === 'object' ? element.data : {}
   switch (type) {
@@ -165,7 +166,10 @@ async function normalizeMessagePart(
     case 'image': {
       const url = messageElementUrl(data)
       const metadata = imageMetadata(data)
-      const localUrl = imageDelivery === 'cache' && url ? await mediaCache.cacheImage(accountId, url) : undefined
+      // SDK 标记正文图片。普通附件即使没有 QQNT 元数据，也保留其附件来源。
+      const inline = data.imageSource === 'inline' || data.imageinfo != null
+        || (data.imageInfo != null && !metadata.imageInfo)
+      const localUrl = !inline && imageDelivery === 'cache' && url ? await mediaCache.cacheImage(accountId, url) : undefined
       const name = typeof data.name === 'string' ? data.name : undefined
       const description = typeof data.description === 'string' && data.description.trim()
         ? data.description.trim()
@@ -174,7 +178,7 @@ async function normalizeMessagePart(
         type: 'image',
         ...(url ? { url } : {}),
         ...metadata,
-        imageOrigin: metadata.imageInfo ? 'attachment' : 'inline',
+        imageOrigin: inline ? 'inline' : 'attachment',
         ...(localUrl ? { localUrl } : {}),
         ...(name ? { name } : {}),
         ...(description ? { description } : {}),
@@ -301,7 +305,9 @@ async function prepareConversationMessages(
   let page = await store.listMessagesPage(conversationId, limit, before, through, accountId)
   if (!accountId) return page
   const upgrades = page.messages.flatMap((message) => {
-    if (forwardPart(message) || message.parts?.[0]?.type === 'nudge') return []
+    // 只迁移老版本留下的纯文本记录，避免将新消息中的示例文本改写为转发。
+    if (message.direction !== 'incoming' || message.rawMessageType !== undefined
+      || message.parts?.some(part => part.type !== 'text')) return []
     const parsed = parseForwardText(message.content)
     return parsed ? [{ messageId: message.id, patch: { parts: [parsed] } }] : []
   })
@@ -324,7 +330,8 @@ async function prepareConversationMessages(
 function messageSceneIndexes(event: IncomingMessageLike): { msgIdx?: string; refMsgIdx?: string } {
   let msgIdx = event.msg_idx
   let refMsgIdx: string | undefined
-  const ext = Array.isArray(event.message_scene?.ext) ? event.message_scene.ext : []
+  const scene = event.message_scene ?? event.messagescene
+  const ext = Array.isArray(scene?.ext) ? scene.ext : []
   for (const value of ext) {
     if (typeof value !== 'string') continue
     if (value.startsWith('msg_idx=')) msgIdx = value.slice('msg_idx='.length)
@@ -428,7 +435,7 @@ async function getGroupDetails(
 }
 
 async function normalizeIncoming(event: IncomingMessageLike, accountId: string): Promise<{ conversation: Conversation; message: StoredMessage } | null> {
-  const isNudge = event.raw_message_type === 104
+  const isNudge = event.raw_message_type === RawMessageType.Nudge
   const from = isNudge ? event.nudge?.from : undefined
   const group = event.message_type === 'group'
   const nudgeOpenid = (group && from?.member_openid) || from?.user_openid || from?.id
@@ -487,6 +494,7 @@ async function normalizeIncoming(event: IncomingMessageLike, accountId: string):
       id: event.message_id || event.id || randomUUID(),
       conversationId,
       direction: 'incoming',
+      rawMessageType: event.raw_message_type ?? null,
       senderId,
       senderOpenid,
       senderName,

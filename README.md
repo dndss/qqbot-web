@@ -7,7 +7,7 @@
 - 支持用手机 QQ 扫码授权机器人，也可手动填写 AppID 和 App Secret
 - WebSocket 连接 QQ 官方网关
 - 接收群聊和 C2C 私聊消息
-- 群聊和好友私聊收到戳一戳（SDK `raw_message_type === 104`）时，聊天区居中显示双方和动作，会话预览与历史记录同步保留。目标是当前机器人时显示“你”。
+- 群聊和好友私聊收到戳一戳（SDK `RawMessageType.Nudge`，数值 104）时，聊天区居中显示双方和动作，会话预览与历史记录同步保留。目标是当前机器人时显示“你”。
 - 电脑端支持左侧导航、会话列表、聊天和可收起的详情栏。手机端使用底部导航，聊天、详情页可逐级返回。
 - 「消息」按会话顺序显示，可以按群聊、私聊和未读筛选。「联系人」按名称排列机器人已有的会话，不读取个人 QQ 好友名单。
 - 支持深色主题、表情输入和桌面端快捷选图
@@ -159,12 +159,17 @@ SDK 的唯一源码维护入口为仓库外层的 `sdk/qq-official-bot`。Web �
 `src/` 是历史快照，不作为 SDK 修改或重新构建的入口。SDK 修改后必须在源码目录
 执行 `pnpm run build`，再同步产物并刷新已安装依赖。上游仓库及同步说明见该目录下的 `README.md`。
 内置 SDK 的版本号可能保持不变，单独执行 `pnpm install` 有时会保留旧副本。
-一键更新、`pnpm start` 和 `pnpm dev` 会核对已安装的 SDK 与内置构建产物的 JavaScript 文件。
+一键更新、`pnpm start` 和 `pnpm dev` 会核对已安装的 SDK 与内置构建产物的 JavaScript 文件及类型声明。
 发现差异时会执行 `pnpm update qq-official-bot --save=false --offline` 并再次核对。
 若启动时报 `Named export 'parseForwardMessage' not found`，先检查
 `packages/qq-official-bot/lib/message/index.js` 是否导出了 `parseForwardMessage`。
 若缺少导出，须先从 SDK 源码仓库构建并同步完整产物，重新安装相同的包无法补回接口。
 若内置产物完整但离线刷新失败，请在 Web 项目目录执行 `pnpm update qq-official-bot --save=false` 后重启。
+
+新消息按 SDK 的消息段顺序展示。转发外层附件已在消息段中，不会重复显示。
+工作台将接收消息的网关类型保存为 `rawMessageType`，网关未提供类型时保存为 `null`。读取历史记录时，
+只对缺少该字段的旧纯文本记录尝试恢复转发，对旧引用快照尝试补全嵌套图片。
+正文标签生成的图片由 SDK 标为 `imageSource: 'inline'`，不参与服务端图片缓存或下载凭证更新。
 
 群公告查询使用 `bot.getGroupAnnouncements`。如果拉取更新后已安装的 SDK 缺少此方法，可在 Web 目录执行 `pnpm update qq-official-bot --save=false` 刷新本地依赖，再重启工作台。
 

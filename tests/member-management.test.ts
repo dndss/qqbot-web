@@ -9,7 +9,7 @@ import { JsonStore } from '../src/store.ts'
 import type { Conversation, StoredMessage } from '../src/types.ts'
 
 const source = await readFile(new URL('../src/server.ts', import.meta.url), 'utf8')
-const { Bot, MessageEvent } = createRequire(import.meta.url)('qq-official-bot')
+const { Bot, MessageEvent, RawMessageType } = createRequire(import.meta.url)('qq-official-bot')
 const compiled = stripTypeScriptTypes(source.slice(source.indexOf('function requireCurrentBot('), source.indexOf('function errorMessage(')))
 const normalizer = stripTypeScriptTypes(source.slice(source.indexOf('async function normalizeIncoming('), source.indexOf('async function handleIncoming(')))
 const group: Conversation = { id: 'group:g', type: 'group', targetId: 'g', title: '测试群', subtitle: '', updatedAt: 0, unread: 0, lastMessage: '' }
@@ -42,7 +42,7 @@ function fixture() {
       getUserInfo: async (openid: string) => { calls.push(openid); return { username: '新昵称', avatar: 'https://example.com/avatar.png', allow_proactive_msg: false, union_openid: 'unused' } },
       batchRemoveGroupMembers: async (groupId: string, members: string[]) => { calls.push([groupId, [...members]]); return { remove_members_result: 'success' } },
     },
-    botAccountId: 'account', botAppid: 'app', connectionState: 'connected', connectionOperation: 1, shuttingDown: false,
+    RawMessageType, botAccountId: 'account', botAppid: 'app', connectionState: 'connected', connectionOperation: 1, shuttingDown: false,
     userProfileRequests: new Map(), memberRemovalRequests: new Set(), userProfileCallTimes: new WeakMap(), memberRemovalCallTimes: new WeakMap(),
     store: {
       getActiveAccount: () => ({ id: 'account' }),

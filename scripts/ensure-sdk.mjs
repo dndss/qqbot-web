@@ -8,7 +8,7 @@ export function sdkMatches(bundled, installed) {
   if (!existsSync(join(bundled, 'index.js'))) {
     throw new Error('缺少内置 SDK 构建产物，请检查 packages/qq-official-bot/lib。')
   }
-  return readdirSync(bundled, { recursive: true }).filter(file => file.endsWith('.js')).every(file => {
+  return readdirSync(bundled, { recursive: true }).filter(file => file.endsWith('.js') || file.endsWith('.d.ts')).every(file => {
     const target = join(installed, file)
     return existsSync(target) && readFileSync(target).equals(readFileSync(join(bundled, file)))
   })
